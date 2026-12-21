@@ -7,6 +7,7 @@ from opendbc.car import Bus, DT_CTRL
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.volvo.helpers import LcaAuthorityEnvelope
+from opendbc.car.volvo.lot_test import LotTest
 from opendbc.car.volvo.values import CAR, CarControllerParams, VolvoC1PlatformConfig
 from opendbc.car.volvo.volvocan import (create_c1_cancel, create_c1_pscm_message, create_c1_steering_control, create_lca_message,
                                         create_pscm_message, create_lca_3_message, create_lca_2_message, create_lca_4_message,
@@ -24,6 +25,7 @@ class CarController(CarControllerBase):
     self.lca_5_angle_last = 0.0
     self.lca_auth = LcaAuthorityEnvelope()
     self.angle_error = CarControllerParams.ANGLE_ERROR_OVERRIDE
+    self.lot_test = LotTest()  # test-only, inert without the on-device script
 
   def _finish_update(self, actuators, can_sends):
     new_actuators = actuators.as_builder()
@@ -53,10 +55,17 @@ class CarController(CarControllerBase):
     # Torque-authority envelope for driver override
     authority_pos, authority_neg = self.lca_auth.update(CS.out.steeringTorque)
 
+    # Test-only fixed target for empty-lot rack tests (see lot_test.py); None = steer normally
+    target = actuators.steeringAngleDeg
+    if self.lot_test.poll():
+      lot_target = self.lot_test.gate(CS.out.vEgoRaw, CS.out.brakePressed, self.lca_auth.overriding)
+      if lot_target is not None:
+        target = lot_target
+
     # Clamp commanded angle near the wheel
     self.angle_error = self._update_angle_error(CS.out.vEgoRaw)
     apply_angle = float(np.clip(
-      actuators.steeringAngleDeg,
+      target,
       CS.out.steeringAngleDeg - self.angle_error,
       CS.out.steeringAngleDeg + self.angle_error,
     ))
