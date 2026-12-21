@@ -5,7 +5,8 @@ Modes: opendbc/safety/modes/volvo_cma.h with the car-agnostic opendbc/safety/mod
 
 Bus 1 carries no front_1 frames. Cruise comes from forwarded FlexRay frame 14 while the FlexRay box's
 heartbeat is fresh; the comma may send the host heartbeat, a limited set of FlexRay box commands and the
-ASDM accel request (bounded, only with controls allowed).
+ASDM accel request (bounded, only with controls allowed) and the RADAR_INFO lead claim (only "a stopped lead
+is there", only with controls allowed).
 Companion to: opendbc/car/flexray_box.py, opendbc/car/volvo/carstate.py.
 """
 import unittest
@@ -20,6 +21,9 @@ from opendbc.safety.tests.libsafety import libsafety_py
 
 FLEXRAY_BOX_BUS = 1
 ASDM = 0x0A
+RADAR_INFO = 0x1F
+RADAR_INFO_2 = 0x20
+RADAR_INFO_2_N4 = 2000  # payload_id of frame 32's N=4 index 1 phase channel, not the frame itself
 HEARTBEAT_MAX_AGE_US = 2500000  # FLEXRAY_BOX_HEARTBEAT_MAX_AGE_US
 CRUISE_MAX_AGE_US = 250000      # VOLVO_FLEXRAY_BOX_CRUISE_MAX_AGE_US
 ACCEL_MIN, ACCEL_MAX = -448, 256  # VOLVO_ASDM_ACCEL_MIN/MAX
@@ -32,6 +36,30 @@ def asdm(raw, base=bytes(32)):
   value = raw & 0x3FF
   d[8] = value >> 2
   d[9] = (d[9] & 0x3F) | ((value & 0x3) << 6)
+  return bytes(d)
+
+
+def radar_info(has_lead_inv, lead_speed, base=bytes(32)):
+  d = bytearray(base)
+  d[2] = (d[2] & ~0x01) | (has_lead_inv & 0x01)
+  d[3] = (d[3] & ~0x7F) | (lead_speed & 0x7F)
+  return bytes(d)
+
+
+def radar_info_2(has_lead, distance, disallow_cruise, base=bytes(32)):
+  """HAS_LEAD byte 9 bit 5, DISTANCE (signed 10 bit) byte 12 low 2 bits + byte 13, DISALLOW_CRUISE byte 16 bit 3"""
+  d = bytearray(base)
+  d[9] = (d[9] & ~0x20) | ((has_lead & 1) << 5)
+  d[12] = (d[12] & ~0x03) | ((distance >> 8) & 0x03)
+  d[13] = distance & 0xFF
+  d[16] = (d[16] & ~0x08) | ((disallow_cruise & 1) << 3)
+  return bytes(d)
+
+
+def radar_info_2_n4(cancel_cruise, cancel_cruise_inv, base=bytes(32)):
+  """N4_I1_CANCEL_CRUISE byte 22 bit 7, N4_I1_CANCEL_CRUISE_INV byte 22 bit 6"""
+  d = bytearray(base)
+  d[22] = (d[22] & ~0xC0) | ((cancel_cruise & 1) << 7) | ((cancel_cruise_inv & 1) << 6)
   return bytes(d)
 
 
@@ -63,8 +91,14 @@ class TestVolvoCMAFlexRayBox(unittest.TestCase):
     data = self.flexray.make_can_msg('VCU_STATUS_0E', FLEXRAY_BOX_BUS, {'CRUISE_ENABLED': int(enabled)})[1]
     self._rx(fb.forward_id(source, frame_id, cycle, tag), data[:length])
 
-  def _speed(self):
-    self._rx(0x60, self.mid.make_can_msg('SPEED', 0, {'SPEED': 3000})[1], bus=0)
+  def _speed(self, raw=3000):
+    # fill the vehicle_speed sample window so both its min and max settle on this value
+    for _ in range(6):
+      self._rx(0x60, self.mid.make_can_msg('SPEED', 0, {'SPEED': raw})[1], bus=0)
+
+  # raw SPEED counts (VOLVO_SPEED_TO_MS per count) either side of the 10 mph stopped-lead gate (5.4 m/s with margin)
+  SPEED_CRAWL = 500   # ~2.0 m/s
+  SPEED_ROAD = 3000   # ~11.9 m/s
 
   def _engage(self):
     self._heartbeat()
@@ -235,6 +269,77 @@ class TestVolvoCMAFlexRayBox(unittest.TestCase):
     for raw in range(-512, 512):
       self.assertEqual(self._tx(ASDM, asdm(raw, base)), ACCEL_MIN <= raw <= ACCEL_MAX, raw)
 
+  def test_radar_info_needs_controls_and_fresh_flexray_box(self):
+    self.assertFalse(self._tx(RADAR_INFO, radar_info(0, 0)))
+    self._engage()
+    self.assertTrue(self._tx(RADAR_INFO, radar_info(0, 0)))
+    self.assertFalse(self._tx(RADAR_INFO, radar_info(0, 0), bus=0))
+    self.now = CRUISE_MAX_AGE_US + 1
+    self.safety.set_timer(self.now)
+    self.assertFalse(self._tx(RADAR_INFO, radar_info(0, 0)))
+
+  def test_radar_info_must_claim_a_lead_present(self):
+    """A lead vehicle may be claimed present (HAS_LEAD_VEHICLE_INV 0), never absent, at any ego speed"""
+    self._engage()
+    self._speed(self.SPEED_CRAWL)
+    base = bytes(range(32))  # bits around the two lead signals must not matter
+    for has_lead_inv in (0, 1):
+      self.assertEqual(self._tx(RADAR_INFO, radar_info(has_lead_inv, 0, base)), has_lead_inv == 0, has_lead_inv)
+
+  def test_radar_info_stopped_lead_only_at_low_speed(self):
+    """LEAD_VEHICLE_SPEED may be zeroed only while the car itself is at a crawl; above that the radar's lead
+    speed must be forwarded unchanged, so a phantom standing car never appears at road speed."""
+    self._engage()
+    base = bytes(range(32))
+    for raw, stopped_ok in ((self.SPEED_CRAWL, True), (self.SPEED_ROAD, False)):
+      self._speed(raw)
+      # a stopped claim (lead speed 0) is gated on ego speed
+      self.assertEqual(self._tx(RADAR_INFO, radar_info(0, 0, base)), stopped_ok, raw)
+      # a moving-lead claim (nonzero lead speed) is allowed either way
+      for lead_speed in (1, 42, 127):
+        self.assertTrue(self._tx(RADAR_INFO, radar_info(0, lead_speed, base)), (raw, lead_speed))
+
+  def test_radar_info_2_needs_controls_and_fresh_flexray_box(self):
+    self.assertFalse(self._tx(RADAR_INFO_2, radar_info_2(1, 50, 0)))
+    self._engage()
+    self.assertTrue(self._tx(RADAR_INFO_2, radar_info_2(1, 50, 0)))
+    self.assertFalse(self._tx(RADAR_INFO_2, radar_info_2(1, 50, 0), bus=0))
+    self.now = CRUISE_MAX_AGE_US + 1
+    self.safety.set_timer(self.now)
+    self.assertFalse(self._tx(RADAR_INFO_2, radar_info_2(1, 50, 0)))
+
+  def test_radar_info_2_may_only_claim_a_lead_cruise_can_follow(self):
+    """Lead present, cruise allowed, a real (non-negative) distance; anything else is refused. Bits around the
+    three signals must not matter."""
+    self._engage()
+    base = bytes(range(32))
+    for has_lead in (0, 1):
+      for disallow in (0, 1):
+        for distance in (-512, -4, -1, 0, 1, 50, 511):
+          want = has_lead == 1 and disallow == 0 and distance >= 0
+          self.assertEqual(self._tx(RADAR_INFO_2, radar_info_2(has_lead, distance & 0x3FF, disallow, base)), want,
+                           (has_lead, disallow, distance))
+
+  def test_radar_info_2_n4_needs_controls_and_fresh_flexray_box(self):
+    self.assertFalse(self._tx(RADAR_INFO_2_N4, radar_info_2_n4(0, 1)))
+    self._engage()
+    self.assertTrue(self._tx(RADAR_INFO_2_N4, radar_info_2_n4(0, 1)))
+    self.assertFalse(self._tx(RADAR_INFO_2_N4, radar_info_2_n4(0, 1), bus=0))
+    self.now = CRUISE_MAX_AGE_US + 1
+    self.safety.set_timer(self.now)
+    self.assertFalse(self._tx(RADAR_INFO_2_N4, radar_info_2_n4(0, 1)))
+
+  def test_radar_info_2_n4_may_only_clear_the_cancel_bit(self):
+    """openpilot may clear N4_I1_CANCEL_CRUISE (with N4_I1_CANCEL_CRUISE_INV set to match), never set it. Bits
+    around the two signals must not matter."""
+    self._engage()
+    base = bytes(range(32))
+    for cancel_cruise in (0, 1):
+      for cancel_cruise_inv in (0, 1):
+        want = cancel_cruise == 0 and cancel_cruise_inv == 1
+        self.assertEqual(self._tx(RADAR_INFO_2_N4, radar_info_2_n4(cancel_cruise, cancel_cruise_inv, base)), want,
+                         (cancel_cruise, cancel_cruise_inv))
+
   def test_flexray_box_tx_not_allowed_without_flexray_box_mode(self):
     self.assertEqual(self.safety.set_safety_hooks(SAFETY_VOLVO, 0), 0)
     self.safety.init_tests()
@@ -242,6 +347,9 @@ class TestVolvoCMAFlexRayBox(unittest.TestCase):
     self.assertFalse(self._tx(fb.CANID_HOST_HEARTBEAT, bytes(12)))
     self.assertFalse(self._tx(fb.CANID_CMD, fb.build_cmd(fb.CMD_SUBSCRIBE, 0)))
     self.assertFalse(self._tx(ASDM, asdm(0)))
+    self.assertFalse(self._tx(RADAR_INFO, radar_info(0, 0)))
+    self.assertFalse(self._tx(RADAR_INFO_2, radar_info_2(1, 50, 0)))
+    self.assertFalse(self._tx(RADAR_INFO_2_N4, radar_info_2_n4(0, 1)))
 
   def test_lateral_replacements_still_allowed(self):
     # The FlexRay box mode keeps the SPA lateral TX list; LCA_2 is one of the replaced frames.

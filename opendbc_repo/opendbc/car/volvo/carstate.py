@@ -1,10 +1,10 @@
 from opendbc.car import Bus, ButtonType, create_button_events, structs
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.flexray_box import FlexRayBoxMonitor
+from opendbc.car.flexray_box import FlexRayBoxMonitor, SRC_VEHICLE, decode_forward_id
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.volvo.helpers import RackAcceptanceMonitor, pscm_status_supported
-from opendbc.car.volvo.values import CAR, DBC, FLEXRAY_BOX_BUS, FLEXRAY_LONG_MIN_SET_SPEED, VolvoC1PlatformConfig, VolvoFlags
+from opendbc.car.volvo.values import CAR, DBC, FLEXRAY_BOX_BUS, FLEXRAY_LONG_MIN_SET_SPEED, FLEXRAY_RADAR_INFO_2, VolvoC1PlatformConfig, VolvoFlags
 
 GearShifter = structs.CarState.GearShifter
 TransmissionType = structs.CarParams.TransmissionType
@@ -32,8 +32,18 @@ class CarState(CarStateBase):
     if self.flexray_box:
       self.flexray_box_monitor = FlexRayBoxMonitor(FLEXRAY_BOX_BUS)
     self.msg_asdm = {}
-    self.asdm_received = False  # a genuine ASDM frame arrived in this update
-    self.flexray_frame_age = dict.fromkeys(("VCU_STATUS_0E", "VCU_STATUS_1C", "ASDM", "SWM", "LIGHTS"), FLEXRAY_FRAME_MAX_AGE)
+    self.asdm_received = False
+    self.msg_radar_info = {}
+    self.radar_info_received = False
+    self.msg_radar_info_2 = {}
+    self.radar_info_2_received = False  # cycle % 8 == 2
+    self.msg_radar_info_2_n4 = {}
+    self.radar_info_2_n4_received = False  # cycle % 4 == 1
+    if self.flexray_box:
+      self.radar_info_2_n4_parser = CANParser(DBC[CP.carFingerprint][Bus.adas], [('RADAR_INFO_2', float('nan'))], FLEXRAY_BOX_BUS)
+    self.flexray_frame_age = dict.fromkeys(("VCU_STATUS_0E", "VCU_STATUS_1C", "ASDM", "SWM", "LIGHTS", "RADAR_INFO", "RADAR_INFO_2"),
+                                           FLEXRAY_FRAME_MAX_AGE)
+    self.radar_info_2_n4_age = FLEXRAY_FRAME_MAX_AGE
     self.signal_lamps: tuple[bool, bool] | None = None # (left, right) turn signal lamp state
     self.gas_pressed_prev = False
     self.cruise_enabled_prev = False
@@ -67,6 +77,24 @@ class CarState(CarStateBase):
     if self.is_c1:
       return self._update_c1(can_parsers)
     return self._update_spa(can_parsers)
+
+  def capture_radar_info_2_n4(self, can_packets) -> None:
+    latest = None
+    for nanos, frames in can_packets:
+      for address, dat, src in frames:
+        if src != FLEXRAY_BOX_BUS:
+          continue
+        fwd = decode_forward_id(address)
+        if fwd is not None and fwd[1] == SRC_VEHICLE and fwd[2] == FLEXRAY_RADAR_INFO_2 and fwd[3] % 4 == 1:
+          latest = (nanos, dat)
+    if latest is not None:
+      nanos, dat = latest
+      self.radar_info_2_n4_parser.update([(nanos, [(FLEXRAY_RADAR_INFO_2, dat, FLEXRAY_BOX_BUS)])])
+      self.msg_radar_info_2_n4 = dict(self.radar_info_2_n4_parser.vl['RADAR_INFO_2'])
+      self.radar_info_2_n4_age = 0
+    else:
+      self.radar_info_2_n4_age = min(self.radar_info_2_n4_age + 1, FLEXRAY_FRAME_MAX_AGE)
+    self.radar_info_2_n4_received = self.radar_info_2_n4_age == 0
 
   def _update_flexray_frame_ages(self, cp_adas: CANParser) -> dict[str, bool]:
     """Forwarded FlexRay frames have no RX check (CANParser frequency nan): track 100 Hz updates since each last arrived."""
@@ -105,6 +133,10 @@ class CarState(CarStateBase):
       # todo tgf 12/10/26: copy-forward source for dev injection
       self.msg_asdm = dict(cp_adas.vl["ASDM"]) if fresh["ASDM"] else {}
       self.asdm_received = self.flexray_frame_age["ASDM"] == 0
+      self.msg_radar_info = dict(cp_adas.vl["RADAR_INFO"]) if fresh["RADAR_INFO"] else {}
+      self.radar_info_received = self.flexray_frame_age["RADAR_INFO"] == 0
+      self.msg_radar_info_2 = dict(cp_adas.vl["RADAR_INFO_2"]) if fresh["RADAR_INFO_2"] else {}
+      self.radar_info_2_received = self.flexray_frame_age["RADAR_INFO_2"] == 0
       blinkers_valid = present and fresh["SWM"]
       ret.leftBlinker = blinkers_valid and cp_adas.vl["SWM"]["LEFT_SIGNAL_ACTIVE"] == 1
       ret.rightBlinker = blinkers_valid and cp_adas.vl["SWM"]["RIGHT_SIGNAL_ACTIVE"] == 1
@@ -242,7 +274,7 @@ class CarState(CarStateBase):
     if CP.flags & VolvoFlags.FLEXRAY_BOX:
       parsers[Bus.adas] = CANParser(DBC[CP.carFingerprint][Bus.adas], [
         ("VCU_STATUS_0E", float('nan')), ("VCU_STATUS_1C", float('nan')), ("ASDM", float('nan')), ("SWM", float('nan')),
-        ("LIGHTS", float('nan')),
+        ("LIGHTS", float('nan')), ("RADAR_INFO", float('nan')), ("RADAR_INFO_2", float('nan')),
       ], FLEXRAY_BOX_BUS)
     else:
       parsers[Bus.pt] = CANParser(DBC[CP.carFingerprint][Bus.pt], [

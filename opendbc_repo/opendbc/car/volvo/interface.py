@@ -45,6 +45,7 @@ class CarInterface(CarInterfaceBase):
             self.CS.pscm_related_raw = bytes(data)
     if self.flexray_box:
       self.CS.flexray_box_monitor.update(can_packets) # raw link with heartbeat and CMD_ACKs
+      self.CS.capture_radar_info_2_n4(can_packets) # before route_forwarded merges both of frame 32's phases
       can_packets = route_forwarded(can_packets, FLEXRAY_BOX_CONFIG) # forwarded FlexRay frames only
     return super().update(can_packets)
 

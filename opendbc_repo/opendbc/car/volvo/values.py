@@ -35,6 +35,11 @@ FLEXRAY_VCU_STATUS_0E = 14
 FLEXRAY_SWM = 20
 FLEXRAY_VCU_STATUS_1C = 28
 FLEXRAY_LIGHTS = 30
+FLEXRAY_RADAR_INFO = 31
+FLEXRAY_RADAR_INFO_TRIGGER = 30
+FLEXRAY_RADAR_INFO_2 = 32
+FLEXRAY_RADAR_INFO_2_TRIGGER = 31
+FLEXRAY_RADAR_INFO_2_N4_PAYLOAD_ID = 2000
 FLEXRAY_BOX_CONFIG = FlexRayBoxConfig(
   bus=FLEXRAY_BOX_BUS,
   routes=(
@@ -43,10 +48,20 @@ FLEXRAY_BOX_CONFIG = FlexRayBoxConfig(
     FlexRayRoute(FLEXRAY_ASDM, cycle_mask=0x03, cycle_base=0, source=SRC_VEHICLE),
     FlexRayRoute(FLEXRAY_SWM, cycle_mask=0x03, cycle_base=0, source=SRC_VEHICLE),
     FlexRayRoute(FLEXRAY_LIGHTS, cycle_mask=0x03, cycle_base=0, source=SRC_VEHICLE),
+    FlexRayRoute(FLEXRAY_RADAR_INFO, cycle_mask=0x01, cycle_base=0, source=SRC_VEHICLE),
+    # RADAR_INFO_2 is muxed 4 and 8: (cycle % 8 == 2, 25 Hz); (cycle % 4 == 1, 50 Hz)
+    FlexRayRoute(FLEXRAY_RADAR_INFO_2, cycle_mask=0x07, cycle_base=2, source=SRC_VEHICLE),
+    FlexRayRoute(FLEXRAY_RADAR_INFO_2, cycle_mask=0x03, cycle_base=1, source=SRC_VEHICLE),
   ),
   channels=(
     InjectionChannel(FLEXRAY_ASDM, FLEXRAY_ASDM_TRIGGER, source_mask=SOURCE_MASK_FR2, direction=DIRECTION_TO_FR1, cycle_mask=0x03, cycle_base=0,
                      gate_byte_offset=0, gate_mask=0x80, gate_expect=0x80),
+    InjectionChannel(FLEXRAY_RADAR_INFO, FLEXRAY_RADAR_INFO_TRIGGER, source_mask=SOURCE_MASK_FR2, direction=DIRECTION_TO_FR1,
+                     cycle_mask=0x01, cycle_base=0),
+    InjectionChannel(FLEXRAY_RADAR_INFO_2, FLEXRAY_RADAR_INFO_2_TRIGGER, source_mask=SOURCE_MASK_FR2, direction=DIRECTION_TO_FR1,
+                     cycle_mask=0x07, cycle_base=2),
+    InjectionChannel(FLEXRAY_RADAR_INFO_2, FLEXRAY_RADAR_INFO_2_TRIGGER, source_mask=SOURCE_MASK_FR2, direction=DIRECTION_TO_FR1,
+                     cycle_mask=0x03, cycle_base=1, payload_id=FLEXRAY_RADAR_INFO_2_N4_PAYLOAD_ID),
   ),
   data_rate=DATA_RATE_5M,
 )
@@ -87,6 +102,12 @@ class CarControllerParams:
 
   ASDM_ACCEL_MIN = -3.5  # m/s^2
   ASDM_ACCEL_MAX = 2.0   # m/s^2
+  ASDM_AUX_A_ACTIVE = -30 # todo tgf 12/20/26: seems to be a value the car holds when there's a lead vehicle
+  RADAR_SPOOF_ENGAGE_ACCEL = -0.2  # m/s^2 commanded: openpilot is braking
+  RADAR_SPOOF_RELEASE_ACCEL = 0.3  # m/s^2 commanded: openpilot is pulling away again
+  RADAR_SPOOF_STOPPED_SPEED = 10 * CV.MPH_TO_MS # only spoof when we're less than this speed
+  RADAR_SPOOF_LEAD_DISTANCE = 50 # todo tgf 12/20/26: fixed test value to see whether the car accepts a lead
+  RADAR_SPOOF_LEAD_DISTANCE_N4 = 0 # todo tgf 12/20/26: fixed test value to see whether the car accepts a lead
 
   RACK_ECHO_GRACE_FRAMES = 50    # 0.5 s after openpilot starts steering (20-80 ms observed)
   RACK_ECHO_REFUSED_FRAMES = 20  # 0.2 s of echo 0 after the grace period

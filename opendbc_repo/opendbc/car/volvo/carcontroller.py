@@ -8,9 +8,12 @@ from opendbc.car.flexray_box import FlexRayBoxSession
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.volvo.helpers import LcaAuthorityEnvelope
-from opendbc.car.volvo.values import CAR, FLEXRAY_ASDM, FLEXRAY_BOX_BUS, FLEXRAY_BOX_CONFIG, CarControllerParams, VolvoC1PlatformConfig, VolvoFlags
+from opendbc.car.volvo.values import (CAR, FLEXRAY_ASDM, FLEXRAY_BOX_BUS, FLEXRAY_BOX_CONFIG, FLEXRAY_RADAR_INFO, FLEXRAY_RADAR_INFO_2,
+                                      FLEXRAY_RADAR_INFO_2_N4_PAYLOAD_ID, CarControllerParams,
+                                      VolvoC1PlatformConfig, VolvoFlags)
 from opendbc.car.volvo.volvocan import (create_asdm_message, create_c1_cancel, create_c1_pscm_message, create_c1_steering_control,
-                                        create_lca_message,
+                                        create_lca_message, create_radar_info_2_message, create_radar_info_2_n4_message,
+                                        create_radar_info_message,
                                         create_pscm_message, create_lca_3_message, create_lca_2_message, create_lca_4_message,
                                         create_lca_5_message, create_pscm_related_message)
 
@@ -28,6 +31,7 @@ class CarController(CarControllerBase):
     self.angle_error = CarControllerParams.ANGLE_ERROR_OVERRIDE
     self.flexray_box = bool(CP.flags & VolvoFlags.FLEXRAY_BOX)
     self.flexray_inject_dev = bool(CP.flags & VolvoFlags.FLEXRAY_INJECT_DEV)
+    self.spoof_lead = False
     if self.flexray_box:
       self.flexray_box_session = FlexRayBoxSession(FLEXRAY_BOX_CONFIG)
       self.flexray_packer = CANPacker(dbc_names[Bus.adas])
@@ -43,6 +47,15 @@ class CarController(CarControllerBase):
       return self._update_c1(CC, CS)
     return self._update_spa(CC, CS)
 
+  def _spoofing_lead(self, CC) -> bool:
+    if not CC.longActive:
+      self.spoof_lead = False
+    elif CC.actuators.accel > CarControllerParams.RADAR_SPOOF_RELEASE_ACCEL:
+      self.spoof_lead = False
+    elif CC.actuators.accel < CarControllerParams.RADAR_SPOOF_ENGAGE_ACCEL:
+      self.spoof_lead = True
+    return self.spoof_lead
+
   def _flexray_box_sends(self, CC, CS):
     if not self.flexray_box:
       return []
@@ -52,8 +65,33 @@ class CarController(CarControllerBase):
       stock_accel = CS.msg_asdm['ASDM_ACCEL_DECEL_REQUEST']
       accel = min(CC.actuators.accel, stock_accel) if CC.longActive else stock_accel # OP may only brake harder than stock ACC
       accel = float(np.clip(accel, CarControllerParams.ASDM_ACCEL_MIN, CarControllerParams.ASDM_ACCEL_MAX))
-      msg = create_asdm_message(self.flexray_packer, CS.msg_asdm, accel, FLEXRAY_BOX_BUS)
+      #  todo tgf 12/19/26: AUX_A looks like the stock ACC's target-present flag. Force the
+      #  braking-behind-a-lead value while openpilot owns the request, to test whether that keeps the car
+      #  tracking it below 5 mph instead of cancelling with "no lead vehicle"
+      aux_a = CarControllerParams.ASDM_AUX_A_ACTIVE if CC.longActive else None
+      msg = create_asdm_message(self.flexray_packer, CS.msg_asdm, accel, FLEXRAY_BOX_BUS, aux_a)
       self.flexray_box_session.note_payload(self.frame, CS.flexray_box_monitor, FLEXRAY_ASDM, msg[1])
+      sends.append(msg)
+    spoof_lead = self._spoofing_lead(CC)  # latched on every frame, not only the ones that can send
+    if (self.flexray_inject_dev and CC.enabled and CS.flexray_box_monitor.present and CS.msg_radar_info and
+        CS.radar_info_received and spoof_lead):
+      lead_stopped = CS.out.vEgo <= CarControllerParams.RADAR_SPOOF_STOPPED_SPEED
+      msg = create_radar_info_message(self.flexray_packer, CS.msg_radar_info, FLEXRAY_BOX_BUS, lead_stopped)
+      self.flexray_box_session.note_payload(self.frame, CS.flexray_box_monitor, FLEXRAY_RADAR_INFO, msg[1])
+      sends.append(msg)
+    if (self.flexray_inject_dev and CC.enabled and CS.flexray_box_monitor.present and CS.msg_radar_info_2 and
+        CS.radar_info_2_received and spoof_lead):
+      msg = create_radar_info_2_message(self.flexray_packer, CS.msg_radar_info_2, FLEXRAY_BOX_BUS,
+                                        CarControllerParams.RADAR_SPOOF_LEAD_DISTANCE)
+      self.flexray_box_session.note_payload(self.frame, CS.flexray_box_monitor, FLEXRAY_RADAR_INFO_2, msg[1])
+      sends.append(msg)
+    if (self.flexray_inject_dev and CC.enabled and CS.flexray_box_monitor.present and CS.msg_radar_info_2_n4 and
+        CS.radar_info_2_n4_received and spoof_lead):
+      msg = create_radar_info_2_n4_message(self.flexray_packer, CS.msg_radar_info_2_n4, FLEXRAY_BOX_BUS,
+                                           CarControllerParams.RADAR_SPOOF_LEAD_DISTANCE_N4)
+      msg = (FLEXRAY_RADAR_INFO_2_N4_PAYLOAD_ID, msg[1], msg[2])
+      self.flexray_box_session.note_payload(self.frame, CS.flexray_box_monitor, FLEXRAY_RADAR_INFO_2, msg[1],
+                                            payload_id=FLEXRAY_RADAR_INFO_2_N4_PAYLOAD_ID)
       sends.append(msg)
     return sends
 

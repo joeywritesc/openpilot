@@ -22,6 +22,15 @@ GENUINE_ASDM = {
   'FORWARDED_BYTES_4': 0x12345678, 'FORWARDED_BYTES_5': 0x0102030405AB, 'FORWARDED_BYTES_6': 0xA0B0C0D0E0F0,
   'FORWARDED_BYTES_7': 0x78, 'TAIL_CHECKSUM': 156, 'FORWARDED_BYTES_8': 0x00, 'TAIL_COUNTER': 7,
 }
+GENUINE_RADAR_INFO = {
+  'HAS_LEAD_VEHICLE_INV': 1, 'LEAD_VEHICLE_SPEED': 42, 'NEW_SIGNAL_1': 1, 'NEW_SIGNAL_9': 0x15, 'NEW_SIGNAL_14': 0x2A,
+  'FORWARDED_BITS_1': 0x5A, 'FORWARDED_BITS_8': 0x321, 'FORWARDED_BITS_14': 0x0102030405AB, 'FORWARDED_BITS_17': 0x12345678,
+}
+GENUINE_RADAR_INFO_2 = {
+  'N8_I2_HAS_LEAD': 0, 'N8_I2_LEAD_VEHICLE_DISTANCE': -4, 'N8_I2_DISALLOW_CRUISE': 1, 'N8_I2_NEW_SIGNAL_6': 0x2A,
+  'N4_I1_LEAD_VEHICLE_DISTANCE': 0x155, 'N4_I1_CHECKSUM_1': 0x82, 'N4_I1_COUNTER': 4, 'N4_I1_CHECKSUM_2': 0x32,
+  'FORWARDED_BITS_1': 0x123456789ABC, 'FORWARDED_BITS_4': 0x1234567, 'FORWARDED_BITS_8': 0x1234_5678_9ABC,
+}
 # Genuine ASDM tail checksum (byte 29) for each tail counter (byte 31), with bytes 28/30 = 0x78/0x00 (route 00000052)
 ASDM_TAIL_CHECKSUMS = (104, 245, 79, 210, 38, 187, 1, 156, 244, 105, 211, 78, 186, 39, 157)
 
@@ -40,17 +49,19 @@ def flexray_box_interface(identity, alpha=False):
 
 def flexray(name, values, cycle, source=fb.SRC_ECU):
   _, data, _ = FLEXRAY.make_can_msg(name, FLEXRAY_BOX_BUS, values)
-  frame_id = {'VCU_STATUS_0E': 14, 'VCU_STATUS_1C': 28, 'ASDM': 10, 'SWM': 20, 'LIGHTS': 30}[name]
+  frame_id = {'VCU_STATUS_0E': 14, 'VCU_STATUS_1C': 28, 'ASDM': 10, 'SWM': 20, 'LIGHTS': 30, 'RADAR_INFO': 31, 'RADAR_INFO_2': 32}[name]
   return fb.forward_id(source, frame_id, cycle), data, FLEXRAY_BOX_BUS
 
 
 def flexray_box_sources(identity, frame, *, cruise=True, heartbeat=True, cruise_frame=True, counter=None, blinker=None,
-                        pedal=None, lamps=None, asdm_step=2, speed=None):
+                        pedal=None, lamps=None, asdm_step=2, speed=None, radar=True, radar_2=True):
   """bus 0/2 as on any SPA car; bus 1 is the FlexRay box: a 10 Hz heartbeat and forwarded frames 14, 10 and 20 at 50 Hz.
   blinker: None = no SWM frame, else 'left', 'right' or '' (SWM present, no indication).
   pedal: None = no VCU_STATUS_1C frame, else the accelerator pedal position in percent.
   lamps: None = no LIGHTS frame, else (left, right) turn signal lamp state.
   asdm_step: forward ASDM every this many frames (its own clock, independent of the others).
+  radar: forward RADAR_INFO, which is subscribed on every even cycle (100 Hz), not every fourth one.
+  radar_2: forward RADAR_INFO_2's cycle % 8 == 2 phase (25 Hz).
   speed: None = the default SPEED frame, else raw SPEED counts (m/s = counts * SPEED_TO_MS)."""
   result = [m for m in sources(identity, frame=frame) if m[2] != FLEXRAY_BOX_BUS]
   if speed is not None:
@@ -64,6 +75,10 @@ def flexray_box_sources(identity, frame, *, cruise=True, heartbeat=True, cruise_
       result.append(flexray('VCU_STATUS_0E', {'CRUISE_ENABLED': int(cruise)}, cycle))
     if pedal is not None:
       result.append(flexray('VCU_STATUS_1C', {'ACCEL_PEDAL': pedal}, cycle))
+  if radar:
+    result.append(flexray('RADAR_INFO', GENUINE_RADAR_INFO, (frame * 2) % 64, source=fb.SRC_VEHICLE))
+  if radar_2 and frame % 4 == 1:
+    result.append(flexray('RADAR_INFO_2', GENUINE_RADAR_INFO_2, (frame * 2) % 64, source=fb.SRC_VEHICLE))  # cycle % 8 == 2
   if frame % asdm_step == 0:
     result.append(flexray('ASDM', GENUINE_ASDM, (frame * 4) % 64))  # cycle % 4 == 0, as subscribed
   if frame % 2 == 0:
@@ -415,6 +430,26 @@ def test_long_active_brakes_harder_but_never_accelerates_past_stock(op_accel, ex
     assert parser.vl['ASDM']['ASDM_ACCEL_DECEL_REQUEST'] == expected
 
 
+@pytest.mark.parametrize('long_active, expected', ((True, CarControllerParams.ASDM_AUX_A_ACTIVE),
+                                                   (False, GENUINE_ASDM['ASDM_ACCEL_DECEL_AUX_A'])))
+def test_long_active_forces_aux_a(long_active, expected):
+  """AUX_A is held in the braking-behind-a-lead range while openpilot owns the request, and passed through
+  unchanged when it doesn't (gas override), see carcontroller.py"""
+  cp, ci = flexray_box_interface('POLESTAR_2', alpha=True)
+  lib = start_safety(cp)
+  run(ci, lib, car_control(enabled=False), 20)
+  cc = car_control()
+  cc.longActive = long_active
+  _, sent = run(ci, lib, cc, 20, start=20)
+  asdm = [m for m in sent if m[0] == 0x0A]
+  assert asdm
+  from opendbc.can import CANParser
+  parser = CANParser('volvo_flexray_generated', [('ASDM', float('nan'))], FLEXRAY_BOX_BUS)
+  for _, data, _ in asdm:
+    parser.update([(1, [(10, data, FLEXRAY_BOX_BUS)])])
+    assert parser.vl['ASDM']['ASDM_ACCEL_DECEL_AUX_A'] == expected
+
+
 def test_dev_injection_needs_engagement():
   cp, ci = flexray_box_interface('POLESTAR_2', alpha=True)
   lib = start_safety(cp)
@@ -439,6 +474,201 @@ def test_asdm_repack_is_byte_exact(accel):
     # every byte but the accel request (8, 9), the tail checksum (29) and the tail counter (31) survives
     untouched = [i for i in range(32) if i not in (8, 9, 29, 31)]
     assert [repacked[i] for i in untouched] == [genuine[i] for i in untouched]
+
+
+def radar_info_parser():
+  from opendbc.can import CANParser
+  return CANParser('volvo_flexray_generated', [('RADAR_INFO', float('nan'))], FLEXRAY_BOX_BUS)
+
+
+# raw SPEED counts either side of CarControllerParams.RADAR_SPOOF_STOPPED_SPEED (10 mph, SPEED_TO_MS per count)
+CRAWLING_SPEED, ROAD_SPEED = 700, 2000
+
+
+@pytest.mark.parametrize('speed, stopped', ((CRAWLING_SPEED, True), (ROAD_SPEED, False)))
+def test_radar_info_claims_a_lead_while_braking(speed, stopped):
+  """While openpilot brakes under its own control, RADAR_INFO goes out claiming a lead vehicle and carrying every
+  other bit of the genuine frame. Its speed is only zeroed once the car itself is down to a crawl, see
+  carcontroller.py"""
+  cp, ci = flexray_box_interface('POLESTAR_2', alpha=True)
+  lib = start_safety(cp)
+  states, _ = run(ci, lib, car_control(enabled=False), 40, speed=speed)
+  assert (states[-1].vEgo <= CarControllerParams.RADAR_SPOOF_STOPPED_SPEED) == stopped
+  cc = car_control()
+  cc.longActive = True
+  cc.actuators.accel = -2.0
+  _, sent = run(ci, lib, cc, 20, start=40, speed=speed)
+  radar = [m for m in sent if m[0] == 31]
+  assert len(radar) == 20  # one payload per genuine frame, 100 Hz
+  _, genuine, _ = FLEXRAY.make_can_msg('RADAR_INFO', FLEXRAY_BOX_BUS, GENUINE_RADAR_INFO)
+  expected_speed = 0 if stopped else GENUINE_RADAR_INFO['LEAD_VEHICLE_SPEED']
+  parser = radar_info_parser()
+  for _, data, bus in radar:
+    assert bus == FLEXRAY_BOX_BUS
+    parser.update([(1, [(31, data, FLEXRAY_BOX_BUS)])])
+    assert parser.vl['RADAR_INFO']['HAS_LEAD_VEHICLE_INV'] == 0
+    assert parser.vl['RADAR_INFO']['LEAD_VEHICLE_SPEED'] == expected_speed
+    # only the two lead signals change: they live in bytes 2 and 3
+    assert [data[i] for i in range(32) if i not in (2, 3)] == [genuine[i] for i in range(32) if i not in (2, 3)]
+    assert data[2] == genuine[2] & ~0x01
+    assert data[3] == (genuine[3] & ~0x7F if stopped else genuine[3])
+
+
+@pytest.mark.parametrize('long_active, accel', ((True, 0.0), (True, 1.0), (False, -2.0)))
+def test_radar_info_left_alone_unless_braking(long_active, accel):
+  """Nothing is sent unless openpilot is braking under its own control, so the FlexRay box relays the genuine frame"""
+  cp, ci = flexray_box_interface('POLESTAR_2', alpha=True)
+  lib = start_safety(cp)
+  run(ci, lib, car_control(enabled=False), 20)
+  cc = car_control()
+  cc.longActive = long_active
+  cc.actuators.accel = accel
+  _, sent = run(ci, lib, cc, 20, start=20)
+  assert not any(m[0] == 31 for m in sent)
+
+
+def test_radar_info_spoof_latches_through_accel_blips():
+  """The claim holds through a small positive blip, and clears once openpilot really pulls away"""
+  cp, ci = flexray_box_interface('POLESTAR_2', alpha=True)
+  lib = start_safety(cp)
+  run(ci, lib, car_control(enabled=False), 20)
+  cc = car_control()
+  cc.longActive = True
+  frame = 20
+  for accel, want in ((-2.0, True), (0.1, True), (CarControllerParams.RADAR_SPOOF_RELEASE_ACCEL + 0.1, False)):
+    cc.actuators.accel = accel
+    _, sent = run(ci, lib, cc, 10, start=frame)
+    frame += 10
+    assert any(m[0] == 31 for m in sent) == want, accel
+
+
+def test_radar_info_repack_is_byte_exact():
+  """The injected frame is rebuilt from the parsed signals, so the packed signals must tile frame 31 exactly:
+  anything missing would go out as zeroed bits"""
+  from opendbc.car.volvo.volvocan import create_radar_info_message
+  parser = radar_info_parser()
+  for genuine in (bytes(range(32)), bytes(range(255, 223, -1)), bytes(32), b'\xff' * 32):
+    for lead_stopped in (True, False):
+      parser.update([(1, [(31, genuine, FLEXRAY_BOX_BUS)])])
+      _, repacked, _ = create_radar_info_message(FLEXRAY, dict(parser.vl['RADAR_INFO']), FLEXRAY_BOX_BUS, lead_stopped)
+      expected = bytearray(genuine)
+      expected[2] &= ~0x01
+      if lead_stopped:
+        expected[3] &= ~0x7F
+      assert bytes(repacked) == bytes(expected)
+
+
+def radar_info_2_parser():
+  from opendbc.can import CANParser
+  return CANParser('volvo_flexray_generated', [('RADAR_INFO_2', float('nan'))], FLEXRAY_BOX_BUS)
+
+
+def test_radar_info_2_claims_a_lead_while_braking():
+  """While openpilot brakes, RADAR_INFO_2's cycle % 8 == 2 frame goes out with a lead present at the test distance and
+  cruise allowed, every other bit of the genuine frame unchanged"""
+  cp, ci = flexray_box_interface('POLESTAR_2', alpha=True)
+  lib = start_safety(cp)
+  run(ci, lib, car_control(enabled=False), 40, speed=CRAWLING_SPEED)
+  cc = car_control()
+  cc.longActive = True
+  cc.actuators.accel = -2.0
+  _, sent = run(ci, lib, cc, 20, start=40, speed=CRAWLING_SPEED)
+  radar = [m for m in sent if m[0] == 32]
+  assert len(radar) == 5  # one payload per genuine frame, 25 Hz
+  _, genuine, _ = FLEXRAY.make_can_msg('RADAR_INFO_2', FLEXRAY_BOX_BUS, GENUINE_RADAR_INFO_2)
+  parser = radar_info_2_parser()
+  for _, data, bus in radar:
+    assert bus == FLEXRAY_BOX_BUS
+    parser.update([(1, [(32, data, FLEXRAY_BOX_BUS)])])
+    vl = parser.vl['RADAR_INFO_2']
+    assert vl['N8_I2_HAS_LEAD'] == 1
+    assert vl['N8_I2_LEAD_VEHICLE_DISTANCE'] == CarControllerParams.RADAR_SPOOF_LEAD_DISTANCE
+    assert vl['N8_I2_DISALLOW_CRUISE'] == 0
+    # HAS_LEAD is byte 9 bit 5, the distance byte 12 low 2 bits and byte 13, DISALLOW_CRUISE byte 16 bit 3
+    assert [data[i] for i in range(32) if i not in (9, 12, 13, 16)] == [genuine[i] for i in range(32) if i not in (9, 12, 13, 16)]
+
+
+def test_radar_info_2_left_alone_unless_braking():
+  cp, ci = flexray_box_interface('POLESTAR_2', alpha=True)
+  lib = start_safety(cp)
+  run(ci, lib, car_control(enabled=False), 20)
+  cc = car_control()
+  cc.longActive = True
+  cc.actuators.accel = 0.0
+  _, sent = run(ci, lib, cc, 20, start=20)
+  assert not any(m[0] == 32 for m in sent)
+
+
+def test_radar_info_2_repack_is_byte_exact():
+  """The injected frame is rebuilt from the parsed signals, so they must tile frame 32 exactly"""
+  from opendbc.car.volvo.volvocan import create_radar_info_2_message
+  parser = radar_info_2_parser()
+  for genuine in (bytes(range(32)), bytes(range(255, 223, -1)), bytes(32), bytes([255]) * 32):
+    parser.update([(1, [(32, genuine, FLEXRAY_BOX_BUS)])])
+    _, repacked, _ = create_radar_info_2_message(FLEXRAY, dict(parser.vl['RADAR_INFO_2']), FLEXRAY_BOX_BUS, 50)
+    expected = bytearray(genuine)
+    expected[9] |= 0x20
+    expected[16] &= ~0x08
+    expected[12] = (expected[12] & ~0x03) | 0       # 50 = 0b0000110010: top 2 bits 0
+    expected[13] = 50
+    assert bytes(repacked) == bytes(expected)
+
+
+def _radar_info_2_n4_crc8(byte_28: int, byte_29: int) -> int:
+  """Independent reimplementation (CRC-8, poly 0x1D, init 0, xorout 0x1B, not reflected) to cross-check
+  volvocan._radar_info_2_n4_checksum_1 rather than re-deriving the same formula under test."""
+  crc = 0
+  for b in (byte_28, byte_29):
+    crc ^= b
+    for _ in range(8):
+      crc = ((crc << 1) ^ 0x1D) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+  return crc ^ 0x1B
+
+
+@pytest.mark.parametrize('genuine', (bytes(range(32)), bytes(range(255, 223, -1)), bytes(32), bytes([255]) * 32))
+def test_radar_info_2_n4_repack_is_byte_exact(genuine):
+  """The N=4 index 1 phase payload forces the cancel bits and distance, advances the counter, and recomputes its
+  checksum over the actual bytes 28/29 sent (not the genuine ones); everything else is forwarded unchanged. The
+  dict passed in must come from a single genuine N4-phase frame (CarState.capture_radar_info_2_n4); CANParser
+  doesn't care which phase a frame belongs to, so feeding it a single raw frame here is equivalent."""
+  from opendbc.car.volvo.volvocan import create_radar_info_2_n4_message
+  parser = radar_info_2_parser()
+  parser.update([(1, [(32, genuine, FLEXRAY_BOX_BUS)])])
+  genuine_dict = dict(parser.vl['RADAR_INFO_2'])
+  counter = genuine[28] & 0x0F
+  _, repacked, _ = create_radar_info_2_n4_message(FLEXRAY, genuine_dict, FLEXRAY_BOX_BUS, 0)
+  expected = bytearray(genuine)
+  expected[22] = (expected[22] & ~0xC0) | 0x40  # CANCEL_CRUISE (bit 7) clear, CANCEL_CRUISE_INV (bit 6) set
+  expected[18] &= ~0x01  # N4_I1_LEAD_VEHICLE_DISTANCE = 0: byte18 bit0, byte19, byte20 bit7
+  expected[19] = 0
+  expected[20] &= ~0x80
+  if counter < 15:  # ASDM_COUNTER_MOD; 15 is never a genuine value, see test_radar_info_2_n4_counter_15_left_alone
+    expected[28] = (expected[28] & 0xF0) | ((counter + 1) % 15)
+    expected[27] = _radar_info_2_n4_crc8(expected[28], expected[29])
+  assert bytes(repacked) == bytes(expected)
+
+
+def test_radar_info_2_n4_counter_15_left_alone():
+  """Counter 15 is never a genuine value (0..14); if it ever appeared, leave it and the checksum alone rather than
+  wrapping to something that looks like a real sequence, same as the ASDM tail counter."""
+  from opendbc.car.volvo.volvocan import create_radar_info_2_n4_message
+  genuine = bytearray(range(32))
+  genuine[28] = (genuine[28] & 0xF0) | 0x0F
+  genuine[27] = 0x42
+  parser = radar_info_2_parser()
+  parser.update([(1, [(32, bytes(genuine), FLEXRAY_BOX_BUS)])])
+  _, repacked, _ = create_radar_info_2_n4_message(FLEXRAY, dict(parser.vl['RADAR_INFO_2']), FLEXRAY_BOX_BUS, 0)
+  assert (repacked[28] & 0x0F, repacked[27]) == (0x0F, 0x42)
+
+
+def test_radar_info_2_n4_always_clears_cancel_regardless_of_genuine():
+  """The cancel bits are forced off no matter what the genuine frame carried"""
+  from opendbc.car.volvo.volvocan import create_radar_info_2_n4_message
+  parser = radar_info_2_parser()
+  for genuine in (bytes(32), bytes([255]) * 32):
+    parser.update([(1, [(32, genuine, FLEXRAY_BOX_BUS)])])
+    _, repacked, _ = create_radar_info_2_n4_message(FLEXRAY, dict(parser.vl['RADAR_INFO_2']), FLEXRAY_BOX_BUS, 0)
+    assert repacked[22] & 0xC0 == 0x40
 
 
 @pytest.mark.parametrize('accel, raw', ((-3.5, -448), (2.0, 256), (-5.0, -448), (3.0, 256), (0.0, 0)))

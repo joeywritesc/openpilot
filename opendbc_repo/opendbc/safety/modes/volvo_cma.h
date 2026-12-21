@@ -47,7 +47,11 @@
 #define VOLVO_FR_ASDM              0x0AU
 #define VOLVO_FR_VCU_STATUS_0E     14U
 #define VOLVO_FR_VCU_STATUS_0E_LEN 32U
-#define VOLVO_FLEXRAY_BOX_TX_CNT 3   // host heartbeat, CMD, ASDM: last in VOLVO_TX_MSGS
+#define VOLVO_FR_RADAR_INFO        31U
+#define VOLVO_FR_RADAR_INFO_2      32U
+#define VOLVO_FR_RADAR_INFO_2_N4   2000U
+#define VOLVO_RADAR_SPOOF_STOPPED_SPEED 5400 // milli-m/s
+#define VOLVO_FLEXRAY_BOX_TX_CNT 6   // host heartbeat, CMD, ASDM, RADAR_INFO, RADAR_INFO_2, RADAR_INFO_2_N4: last in VOLVO_TX_MSGS
 #define VOLVO_FRONT_1_RX_CNT 2      // ECM_1, BUS1_CRUISE_CONTROL: last in volvo_rx_checks_spa
 #define VOLVO_FLEXRAY_BOX_CRUISE_MAX_AGE_US 250000U // 250 ms; 10 missed frames
 #define VOLVO_ASDM_ACCEL_MIN (-448)  // -3.5 m/s^2 (1/128 m/s^2 per bit)
@@ -263,6 +267,24 @@ static bool volvo_cma_tx_hook(const CANPacket_t *msg) {
   if (msg->addr == FLEXRAY_BOX_CMD) {
     tx &= flexray_box_cmd_allowed(msg);
   }
+  if (msg->addr == VOLVO_FR_RADAR_INFO) {
+    tx &= controls_allowed && volvo_flexray_box_cruise_fresh();
+    tx &= (msg->data[2] & 0x01U) == 0U; // HAS_LEAD_VEHICLE_INV
+    tx &= ((msg->data[3] & 0x7FU) != 0U) || (vehicle_speed.min <= VOLVO_RADAR_SPOOF_STOPPED_SPEED); // LEAD_VEHICLE_SPEED
+  }
+  if (msg->addr == VOLVO_FR_RADAR_INFO_2) {
+    const uint32_t distance_raw = ((uint32_t)(msg->data[12] & 0x03U) << 8U) | (uint32_t)msg->data[13]; // N8_I2_LEAD_VEHICLE_DISTANCE
+    const int lead_distance = to_signed((int)distance_raw, 10);
+    tx &= controls_allowed && volvo_flexray_box_cruise_fresh();
+    tx &= (msg->data[9] & 0x20U) != 0U; // N8_I2_HAS_LEAD
+    tx &= (msg->data[16] & 0x08U) == 0U; // N8_I2_DISALLOW_CRUISE
+    tx &= lead_distance >= 0;
+  }
+  if (msg->addr == VOLVO_FR_RADAR_INFO_2_N4) {
+    tx &= controls_allowed && volvo_flexray_box_cruise_fresh();
+    tx &= (msg->data[22] & 0x80U) == 0U; // N4_I1_CANCEL_CRUISE
+    tx &= (msg->data[22] & 0x40U) != 0U; // N4_I1_CANCEL_CRUISE_INV
+  }
   if (msg->addr == VOLVO_FR_ASDM) {
     // ASDM_ACCEL_DECEL_REQUEST: byte 8 and the top 2 bits of byte 9, signed
     const uint32_t accel_raw = ((uint32_t)msg->data[8] << 2U) | ((uint32_t)msg->data[9] >> 6U);
@@ -394,6 +416,9 @@ static safety_config volvo_cma_init(uint16_t param) {
     {FLEXRAY_BOX_HOST_HEARTBEAT, VOLVO_PT_BUS, FLEXRAY_BOX_HOST_HB_LEN, .check_relay = false},  // FlexRay box liveness for injection
     {FLEXRAY_BOX_CMD, VOLVO_PT_BUS, FLEXRAY_BOX_CMD_LEN, .check_relay = false},  // FlexRay box commands, opcode-limited in the TX hook
     {VOLVO_FR_ASDM, VOLVO_PT_BUS, 32, .check_relay = false},  // ASDM injection payload, accel bounded in the TX hook
+    {VOLVO_FR_RADAR_INFO, VOLVO_PT_BUS, 32, .check_relay = false},  // RADAR_INFO injection payload, lead claim bounded in the TX hook
+    {VOLVO_FR_RADAR_INFO_2, VOLVO_PT_BUS, 32, .check_relay = false},  // RADAR_INFO_2 injection payload, lead claim bounded in the TX hook
+    {VOLVO_FR_RADAR_INFO_2_N4, VOLVO_PT_BUS, 32, .check_relay = false},  // RADAR_INFO_2 N=4 index 1 phase payload (payload_id, not frame 32 itself), cancel bit bounded in the TX hook
   };
 
   static RxCheck volvo_rx_checks_spa[] = {

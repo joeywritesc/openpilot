@@ -114,12 +114,69 @@ ASDM_INDEX_0_SIGNALS = ('ENABLE_BIT', 'FORWARDED_BYTES_1', 'FORWARDED_BYTES_2', 
                       'TAIL_CHECKSUM', 'FORWARDED_BYTES_8', 'TAIL_COUNTER')
 
 
-def create_asdm_message(packer, msg_asdm: dict, accel: float, bus: int):
-  """ASDM (FlexRay 0x0A) - splices accel/decel into forwarded FlexRay frame"""
+def create_asdm_message(packer, msg_asdm: dict, accel: float, bus: int, aux_a: int | None = None):
+  """ASDM (FlexRay 0x0A) - splices accel/decel into forwarded FlexRay frame.
+
+  aux_a overrides ASDM_ACCEL_DECEL_AUX_A; None keeps the stock value."""
   values = {name: msg_asdm[name] for name in ASDM_INDEX_0_SIGNALS} | {'ASDM_ACCEL_DECEL_REQUEST': accel}
+  if aux_a is not None:
+    values['ASDM_ACCEL_DECEL_AUX_A'] = aux_a
   counter = int(msg_asdm['TAIL_COUNTER'])
   if 0 <= counter < ASDM_COUNTER_MOD:
     next_counter = (counter + 1) % ASDM_COUNTER_MOD
     values['TAIL_COUNTER'] = next_counter
     values['TAIL_CHECKSUM'] = int(msg_asdm['TAIL_CHECKSUM']) ^ asdm_tail_checksum_delta(counter, next_counter)
   return packer.make_can_msg('ASDM', bus, values)
+
+
+RADAR_INFO_FRAME_SIGNALS = (('HAS_LEAD_VEHICLE_INV', 'LEAD_VEHICLE_SPEED')
+                            + tuple(f'NEW_SIGNAL_{i}' for i in range(1, 16))
+                            + tuple(f'FORWARDED_BITS_{i}' for i in range(1, 18)))
+
+
+# N4_I1_* and N8_I2_* are the two mux phases; only N8_I2 phase is read, so N4_I1 names carry whatever bits sit at those positions
+RADAR_INFO_2_FRAME_SIGNALS = (
+  'N4_I1_NEW_SIGNAL_3', 'N4_I1_LEAD_VEHICLE_DISTANCE', 'N4_I1_STANDSTILL', 'N4_I1_CHECKSUM_1', 'N4_I1_COUNTER',
+  'N4_I1_NEW_SIGNAL_1', 'N4_I1_CHECKSUM_2', 'N4_I1_CANCEL_CRUISE', 'N4_I1_CANCEL_CRUISE_INV', 'N8_I2_HAS_LEAD',
+  'N8_I2_LEAD_VEHICLE_DISTANCE', 'N8_I2_NEW_SIGNAL_7', 'N8_I2_NEW_SIGNAL_2', 'N8_I2_NEW_SIGNAL_6', 'N8_I2_DISALLOW_CRUISE',
+) + tuple(f'FORWARDED_BITS_{i}' for i in range(1, 14))
+
+
+def create_radar_info_2_message(packer, msg_radar_info_2: dict, bus: int, distance: int):
+  """RADAR_INFO_2 (FlexRay 0x20), cycle % 8 == 2 phase - claims a lead at `distance` that cruise may follow"""
+  values = {name: msg_radar_info_2[name] for name in RADAR_INFO_2_FRAME_SIGNALS}
+  values |= {'N8_I2_HAS_LEAD': 1, 'N8_I2_LEAD_VEHICLE_DISTANCE': distance, 'N8_I2_DISALLOW_CRUISE': 0}
+  return packer.make_can_msg('RADAR_INFO_2', bus, values)
+
+
+def _radar_info_2_n4_checksum_1(byte_28: int, byte_29: int) -> int:
+  """N4_I1_CHECKSUM_1: CRC-8 (poly 0x1D, init 0, xorout 0x1B, not reflected) over the raw bytes 28 and 29"""
+  crc = 0
+  for b in (byte_28, byte_29):
+    crc ^= b
+    for _ in range(8):
+      crc = ((crc << 1) ^ 0x1D) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+  return crc ^ 0x1B
+
+
+def create_radar_info_2_n4_message(packer, msg_radar_info_2_n4: dict, bus: int, distance: int):
+  """RADAR_INFO_2 (FlexRay 0x20), cycle % 4 == 1 phase - clears N4_I1_CANCEL_CRUISE and sets N4_I1_LEAD_VEHICLE_DISTANCE,
+  advancing the counter and recomputing its checksum to match
+  """
+  values = {name: msg_radar_info_2_n4[name] for name in RADAR_INFO_2_FRAME_SIGNALS}
+  values |= {'N4_I1_CANCEL_CRUISE': 0, 'N4_I1_CANCEL_CRUISE_INV': 1, 'N4_I1_LEAD_VEHICLE_DISTANCE': distance}
+  counter = int(msg_radar_info_2_n4['N4_I1_COUNTER'])
+  if 0 <= counter < ASDM_COUNTER_MOD:
+    # Only recompute the checksum when we actually advance the counter
+    values['N4_I1_COUNTER'] = (counter + 1) % ASDM_COUNTER_MOD
+    _, draft, _ = packer.make_can_msg('RADAR_INFO_2', bus, values | {'N4_I1_CHECKSUM_1': 0})
+    values['N4_I1_CHECKSUM_1'] = _radar_info_2_n4_checksum_1(draft[28], draft[29])
+  return packer.make_can_msg('RADAR_INFO_2', bus, values)
+
+
+def create_radar_info_message(packer, msg_radar_info: dict, bus: int, lead_stopped: bool):
+  """RADAR_INFO (FlexRay 0x1F) - claims a lead vehicle"""
+  values = {name: msg_radar_info[name] for name in RADAR_INFO_FRAME_SIGNALS} | {'HAS_LEAD_VEHICLE_INV': 0}
+  if lead_stopped:
+    values['LEAD_VEHICLE_SPEED'] = 0
+  return packer.make_can_msg('RADAR_INFO', bus, values)
