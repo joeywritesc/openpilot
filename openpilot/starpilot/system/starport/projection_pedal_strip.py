@@ -8,6 +8,8 @@ it plans a few seconds ahead picks up. That means the model would pull away, not
 import math
 import time
 
+from openpilot.starpilot.system.starport.projection_stop_reason import LIGHT, StopReason, planned_stop, read_signs
+
 STOP, BRAKE, HOLD, ACCELERATE = 'STOP', 'BRAKE', 'HOLD', 'ACCELERATE'
 URGENCY = {ACCELERATE: 0, HOLD: 0, BRAKE: 1, STOP: 2}
 COLORS = {STOP: (200, 40, 45), BRAKE: (214, 120, 30), HOLD: (52, 58, 70), ACCELERATE: (38, 130, 84)}
@@ -22,6 +24,7 @@ GO_ON, GO_OFF = 1.5, .7                # m/s, ... means the model would pull awa
 GAP_S = .5                             # longer without data starts over
 
 SIZE = (580, 80)
+REASON_FONT, GAP = 38, 24
 TOP = 344                              # just below the speed
 
 
@@ -76,38 +79,58 @@ class PedalHint:
 
 
 class ProjectionPedalStrip:
-  def __init__(self, rl, ui_state, viewport, message, *, clock=time.monotonic_ns):
+  def __init__(self, rl, ui_state, viewport, message, *, clock=time.monotonic_ns, signs=read_signs):
     self.rl = rl
     self.ui = ui_state
     self.message = message
     self.clock = clock
     self.x = (viewport[0] - SIZE[0]) / 2
     self.hint = PedalHint()
+    self.why = StopReason()
+    self.signs = signs
+
+  def reset(self):
+    self.hint.reset()
+    self.why.reset()
 
   def label(self):
-    """The label for this frame, or None without current model and car data."""
+    """The label for this frame and its reason if known, or None without current model and car data."""
     now, sm, frame = self.clock(), self.ui.sm, self.ui.started_frame
     model = self.message(sm, 'modelV2', now, after_frame=frame)
     car = self.message(sm, 'carState', now, after_frame=frame)
     if model is None or car is None:
-      self.hint.reset()
+      self.reset()
       return None
+    radar = self.message(sm, 'radarState', now, after_frame=frame)
+    # Every frame, not only while braking: a sign counts for some road after it was seen.
+    reason = self.why.update(now, float(car.vEgo), None if radar is None else radar.leadOne, planned_stop(model), self.signs(sm, now, frame))
     action = model.action
-    return self.hint.update(int(sm.logMonoTime['modelV2']), float(action.desiredAcceleration), bool(action.shouldStop),
+    label = self.hint.update(int(sm.logMonoTime['modelV2']), float(action.desiredAcceleration), bool(action.shouldStop),
                             bool(car.standstill), planned_speed(model.velocity))
+    if label is None:
+      return None
+    # Braking with nothing in view is mostly curves and turns, so only a stop is guessed to be a light.
+    known = label == STOP or label == BRAKE and reason != LIGHT
+    return label, reason if known else None
 
   def render(self, visible, fonts, role) -> None:
     if not visible:
-      self.hint.reset()
+      self.reset()
       return
-    label = self.label()
-    if label is None:
+    shown = self.label()
+    if shown is None:
       return
+    label, reason = shown
     rl, y = self.rl, TOP
     rect = rl.Rectangle(self.x, y, *SIZE)
     rl.draw_rectangle_rounded(rect, .35, 8, rl.Color(*COLORS[label], 235))
     ink = rl.Color(255, 255, 255, 255)
     small, big = fonts.measure('MODEL', role, 30), fonts.measure(label, role, 56)
     fonts.draw('MODEL', role, 30, self.x + 28, y + (SIZE[1] - small.height) / 2, ink)
-    left = self.x + 28 + small.width
-    fonts.draw(label, role, 56, left + (self.x + SIZE[0] - left - big.width) / 2, y + (SIZE[1] - big.height) / 2, ink)
+    left, right = self.x + 28 + small.width, self.x + SIZE[0]
+    word = fonts.measure(reason, role, REASON_FONT) if reason else None
+    width = big.width + (GAP + word.width if word else 0)
+    x = left + (right - left - width) / 2
+    fonts.draw(label, role, 56, x, y + (SIZE[1] - big.height) / 2, ink)
+    if word:
+      fonts.draw(reason, role, REASON_FONT, x + big.width + GAP, y + (SIZE[1] - word.height) / 2, ink)

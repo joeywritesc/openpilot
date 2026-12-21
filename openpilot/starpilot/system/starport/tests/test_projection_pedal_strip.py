@@ -87,7 +87,7 @@ class Graphics:
     self.calls += 1
 
 
-def strip(messages):
+def strip(messages, sign=False):
   sm = NS(logMonoTime={'modelV2': 10**9})
   ui = NS(sm=sm, started_frame=3)
   words = []
@@ -97,11 +97,12 @@ def strip(messages):
   def message(source, service, now_ns, *, after_frame):
     asked.append((source is sm, service, now_ns, after_frame))
     return messages.get(service)
-  return ProjectionPedalStrip(Graphics(), ui, (1860, 1240), message, clock=lambda: 77), fonts, words, asked
+  return ProjectionPedalStrip(Graphics(), ui, (1860, 1240), message, clock=lambda: 77, signs=lambda *a: sign), fonts, words, asked
 
 
 PLAN = NS(t=[0., 1., 2.9, 3.2, 5.], x=[0., .2, 1., 2., 4.])
-GOOD = {'modelV2': NS(action=NS(desiredAcceleration=-2., shouldStop=False), velocity=PLAN), 'carState': NS(standstill=False)}
+GOOD = {'modelV2': NS(action=NS(desiredAcceleration=-2., shouldStop=False), velocity=PLAN, position=PLAN), 'carState': NS(standstill=False, vEgo=9.),
+        'radarState': NS(leadOne=NS(present=False))}
 
 
 def test_stopped_and_the_plan_picks_up():
@@ -130,7 +131,8 @@ def test_planned_speed():
 
 
 def test_strip_says_accelerate_when_the_plan_pulls_away():
-  view, fonts, words, _ = strip({'modelV2': NS(action=NS(desiredAcceleration=0., shouldStop=True), velocity=PLAN), 'carState': NS(standstill=True)})
+  model = NS(action=NS(desiredAcceleration=0., shouldStop=True), velocity=PLAN, position=PLAN)
+  view, fonts, words, _ = strip({'modelV2': model, 'carState': NS(standstill=True, vEgo=0.)})
   view.render(True, fonts, None)
   assert words == ['MODEL', ACCELERATE]
 
@@ -139,7 +141,7 @@ def test_draws_the_label_from_current_data():
   view, fonts, words, asked = strip(GOOD)
   view.render(True, fonts, None)
   assert words == ['MODEL', BRAKE]
-  assert asked == [(True, 'modelV2', 77, 3), (True, 'carState', 77, 3)]
+  assert asked == [(True, 'modelV2', 77, 3), (True, 'carState', 77, 3), (True, 'radarState', 77, 3)]
   assert view.x + ps.SIZE[0] / 2 == 930
 
 
@@ -151,3 +153,31 @@ def test_missing_or_hidden_draws_nothing(missing):
   view, fonts, words, asked = strip(GOOD)
   view.render(False, fonts, None)
   assert words == [] and asked == [] and view.hint.label is None
+
+
+def scene(label, *, present=False, speed=9.):
+  model = NS(action=NS(desiredAcceleration=-2. if label == BRAKE else 0., shouldStop=label == STOP), velocity=PLAN, position=PLAN)
+  return {'modelV2': model, 'carState': NS(standstill=False, vEgo=speed), 'radarState': NS(leadOne=NS(present=present, dRel=10., vLead=0.))}
+
+
+@pytest.mark.parametrize('label,present,sign,words', [
+  (STOP, True, False, [STOP, 'CAR']), (STOP, False, True, [STOP, 'SIGN']), (STOP, False, False, [STOP, 'LIGHT?']), (STOP, False, None, [STOP]),
+  (BRAKE, True, False, [BRAKE, 'CAR']), (BRAKE, False, True, [BRAKE, 'SIGN']), (BRAKE, False, False, [BRAKE]),
+  (HOLD, True, True, [HOLD]), (HOLD, False, False, [HOLD])])
+def test_reason_next_to_brake_and_stop(label, present, sign, words):
+  view, fonts, drawn, _ = strip(scene(label, present=present), sign)
+  view.render(True, fonts, None)
+  assert drawn == ['MODEL', *words]
+
+
+def test_no_lead_data_means_no_reason_but_still_a_label():
+  view, fonts, drawn, _ = strip({k: v for k, v in scene(STOP).items() if k != 'radarState'}, True)
+  view.render(True, fonts, None)
+  assert drawn == ['MODEL', STOP]
+
+
+def test_hiding_the_strip_forgets_the_sign():
+  view, fonts, drawn, _ = strip(scene(STOP), True)
+  view.render(True, fonts, None)
+  view.render(False, fonts, None)
+  assert view.why.last_ns is None and view.why.sign_m > ps.planned_stop(NS(velocity=PLAN, position=PLAN))
