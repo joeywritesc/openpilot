@@ -10,6 +10,7 @@ from openpilot.starpilot.system.starport.identity import EXPIRY_WARNING_DAYS
 from openpilot.starpilot.system.starport.projection_exit import ProjectionExit
 from openpilot.starpilot.system.starport.projection_geometry import FALLBACK_VIEWPORT
 from openpilot.starpilot.system.starport.projection_map_lease import MapLeaseWriter
+from openpilot.starpilot.system.starport import projection_nav_screen as nav_screen
 
 CERTIFICATE_NOTICE_NS = 10_000_000_000  # how long the expiry heads-up stays at the start of a drive
 BOOKMARK_NOTICE_NS = 2_000_000_000  # how long "Bookmark Saved" stays after the drive is bookmarked
@@ -167,7 +168,7 @@ class ProjectionOnroad:
                layout_watcher=None, reconnect_notice=""):
     viewport = FALLBACK_VIEWPORT if viewport is None else viewport
     self.width, self.height = viewport
-    self.customization = customization
+    self.customization = nav_screen.arrange(customization)
     self._certificate_notice = certificate_notice(certificate_days)
     self._certificate_notice_until_ns: int | None = None
     self._reconnect_notice = reconnect_notice
@@ -225,6 +226,7 @@ class ProjectionOnroad:
       self.pedal_strip = None
       if self.turn_buttons is not None and getattr(native, 'pedal_strip', None) is not None:
         self.pedal_strip = native.pedal_strip(native.rl, native.ui_state, viewport, native.display_message)
+        self._place_strip()
       self.monitor = native.monitor(native.profile.LARGE)
       self._monitor_pair = None
       self._monitor_pair_ns = None
@@ -260,7 +262,7 @@ class ProjectionOnroad:
         self.favorites = native.favorites(lambda: native.ui_state.started)
         self.favorites.bookmark = lambda: self.bookmark()
         self.favorites.card_bounds = getattr(getattr(self.onroad, 'navigation', None), 'bounds', None)
-        self.favorites.map_rect = lambda: self._map_placement() if self.map is not None else None
+        self.favorites.map_rect = lambda: self._map_end_area() if self.map is not None else None
         self._resources.callback(self.favorites.close)
     except BaseException:
       self._resources.close()
@@ -292,6 +294,10 @@ class ProjectionOnroad:
     self.onroad.close()
 
   def _camera_layer(self, rect, state):
+    if nav_screen.enabled(getattr(self, 'customization', None)):
+      self.native.rl.draw_rectangle_rec(rect, self.native.rl.Color(*nav_screen.BACKGROUND))
+      self.camera_stream = self.camera.stream_type  # still paces frames, so the map draws no more often than the camera did
+      return
     from openpilot.starpilot.ui.path_markers import path_markers
     # The car screen's own lead choices; without them the markers stay off rather than following the comma.
     self.camera.render_camera_model_layer(rect, camera_view=state.appearance.camera_view,
@@ -339,7 +345,8 @@ class ProjectionOnroad:
 
   def apply_layout(self, customization):
     """Switch to a newly saved Android Auto layout without reconnecting."""
-    self.customization = customization
+    self.customization = nav_screen.arrange(customization)
+    self._place_strip()
     self._base_customization = self._projection_customization = None
     self._base_appearance = self._projection_appearance = None
     self.camera.large_ui_gamma_trial = bool((customization or {}).get('largeUiGammaTrial', False))
@@ -347,6 +354,11 @@ class ProjectionOnroad:
     if invalidate is not None:
       invalidate()
     self._ensure_map()
+
+  def _place_strip(self):
+    """The MODEL strip sits below the speed, wherever this layout puts it."""
+    if self.pedal_strip is not None:
+      self.pedal_strip.place(nav_screen.speed_x(self.width) if nav_screen.enabled(self.customization) else None)
 
   def _own_appearance(self, appearance):
     if self.customization is None:
@@ -366,6 +378,11 @@ class ProjectionOnroad:
       return None
     placed = self.customization['widgets'].get('nav_map')
     return placed if placed is not None and placed['enabled'] else None
+
+  def _map_end_area(self):
+    """Where the map's end-navigation button is drawn and tapped."""
+    placed = self._map_placement()
+    return nav_screen.end_area() if placed is not None and nav_screen.enabled(self.customization) else placed
 
   def prepare(self):
     """Before the frame's render target is bound: offscreen map work happens here."""
@@ -397,15 +414,20 @@ class ProjectionOnroad:
     data = self.map_feed.read(self.native.ui_state.sm, navigation_requested=requested,
                               destination=destination_label(document) if document is not None else None)
     self.map.north_up = self.customization is not None and self.customization.get('mapNorthUp') is True
-    self.map.prepare(data, placed['width'], placed['height'])
+    self.map.fullscreen = nav_screen.enabled(self.customization)
+    scale = nav_screen.MAP_SCALE if self.map.fullscreen else 1
+    self.map.prepare(data, placed['width'] * scale, placed['height'] * scale)
 
   def _map_layer(self, rect, state):
     placed = self._map_placement()
     if placed is not None and self.map is not None:
       self.map.draw(self.native.rl.Rectangle(placed['x'], placed['y'], placed['width'], placed['height']),
                     placed['opacity'] / 100.0)
+      if self.map.fullscreen:
+        nav_screen.draw_panel(self.native.rl, self.width)
       if state is not None and self.favorites is not None:
-        self.onroad.navigation_favorites.render_map_end(placed['x'], placed['y'], placed['width'], placed['height'],
+        area = self._map_end_area()
+        self.onroad.navigation_favorites.render_map_end(area['x'], area['y'], area['width'], area['height'],
                                                         state.customization['layouts']['large'])
 
   def _pip_layer(self, rect, state, *, submit=None):

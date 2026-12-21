@@ -5,6 +5,7 @@ import math
 import os
 import time
 from collections import defaultdict
+from dataclasses import replace
 import threading
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -17,10 +18,11 @@ from openpilot.starpilot.navigation.offline_roads import TileStore
 from openpilot.starpilot.navigation.road_tiles import (
   DATA_ZOOM, EXTENT, MAJOR, MINOR, MOTORWAY, STREET, TileKey, decode_road_tile, encode_road_tile, lat_lon, world_xy,
 )
+from openpilot.starpilot.ui.raylib import rl
 from openpilot.starpilot.ui.render_target import load_render_target
 from openpilot.starpilot.ui.onroad_map import (
-  CAR_ANCHOR, HEADING_DEADBAND_DEG, MAX_TURN_DEG_S, ZOOM_FAST_M_PER_PX, ZOOM_SLOW_M_PER_PX, CanvasRequest, MapFix, MapInput, MapOverlay, TileReader,
-  build_canvas, line_strip, route_guidance, snap_to_route, split_route, zoom_for_speed, zoom_target,
+  CAR_ANCHOR, HEADING_DEADBAND_DEG, MAX_CANVAS, MAX_TURN_DEG_S, ZOOM_FAST_M_PER_PX, ZOOM_SLOW_M_PER_PX, CanvasRequest, MapFix, MapInput, MapOverlay,
+  SampleTileReader, TileReader, build_canvas, line_strip, route_guidance, sample_input, snap_to_route, split_route, zoom_for_speed, zoom_target,
 )
 from openpilot.starpilot.system.starport.tests import test_gpu_nv12
 
@@ -987,3 +989,51 @@ def test_google_layer_is_off_unless_google_is_chosen(tmp_path):
   assert chosen_key(path) == ""
   path.write_text(json.dumps({"mapProvider": "google", "googleKey": "AIzaSyFixtureKey_0123456789abcdef"}))
   assert chosen_key(path) == "AIzaSyFixtureKey_0123456789abcdef"
+
+
+def test_fullscreen_canvas_fits_and_is_not_redrawn_every_frame(tmp_path):
+  now = [100.0]
+  overlay = MapOverlay(tmp_path, reader=SampleTileReader(), clock=lambda: now[0])
+  overlay.fullscreen = True
+  base = sample_input()
+  overlay._widget_size = size = (900, 924)
+  overlay._route(base.route)
+  side = overlay._canvas_side(*size)
+  assert side <= MAX_CANVAS and side / 2 > overlay._reach(*size) * overlay._supersample() * 1.22   # room to turn and zoom out
+  drawn = 0
+  for step in range(200):                      # 10 s at 20 Hz and 8 m/s
+    now[0] = 100.0 + step * .05
+    latitude = base.fix.latitude + (step * .05 * 8) / 111320 * math.cos(math.radians(base.fix.bearing))
+    overlay._advance(replace(base, fix=replace(base.fix, latitude=latitude, monotonic=now[0])), now[0])
+    if overlay._needs_canvas(side):
+      drawn += 1
+      overlay._canvas_request = overlay._request(side)
+      overlay._generation_built = overlay.reader.generation
+  assert 1 <= drawn <= 12
+  overlay.reader.close()
+
+
+def test_fullscreen_zooms_closer_and_moves_messages_between_the_buttons(tmp_path):
+  overlay = MapOverlay(tmp_path, reader=SampleTileReader())
+  settled = []
+  for overlay.fullscreen in (False, True):
+    overlay._last_prepare = None
+    for step in range(400):
+      overlay._advance(replace(sample_input(), navigation_active=False), step * .1)
+    settled.append(overlay._m_per_px)
+  assert settled[1] == pytest.approx(settled[0] * .6, rel=.01)
+  rect = rl.Rectangle(30, 30, 1800, 1849)
+  box, scale = overlay._message_box(rect)
+  assert box.x >= 410 and box.x + box.width <= 1450 and scale > 1
+  overlay.fullscreen = False
+  assert overlay._message_box(rect)[1] == 1.0
+
+
+def test_fullscreen_route_is_bolder():
+  base = sample_input()
+  route = np.array([world_xy(*point) for point in base.route], np.float64)
+  request = CanvasRequest(world_xy(base.fix.latitude, base.fix.longitude), 1.0, 1024, route, None, (), (), 1.0)
+  def width(emphasis):
+    points = np.concatenate([strip for _, strip in route_guidance(route, request, base.fix.latitude, emphasis)[-1:]])
+    return np.linalg.norm(points[1] - points[0])
+  assert width(1.7) == pytest.approx(width(1.0) * 1.7, rel=.02)

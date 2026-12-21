@@ -84,10 +84,14 @@ class ProjectionPedalStrip:
     self.ui = ui_state
     self.message = message
     self.clock = clock
-    self.x = (viewport[0] - SIZE[0]) / 2
+    self.centered = (viewport[0] - SIZE[0]) / 2
+    self.x = self.centered
     self.hint = PedalHint()
     self.why = StopReason()
     self.signs = signs
+
+  def place(self, x=None):
+    self.x = self.centered if x is None else x
 
   def reset(self):
     self.hint.reset()

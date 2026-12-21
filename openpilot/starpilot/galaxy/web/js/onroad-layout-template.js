@@ -489,6 +489,10 @@ export const ONROAD_LAYOUT_TEMPLATE = `
             <section v-if="projection" v-show="state.inspectorPanel === 'display'" class="gx-layout__colors gx-layout__display" aria-label="StarPort screen options">
               <div class="gx-layout__subhead"><h4>StarPort screen options</h4></div>
               <p class="gx-note">Only the StarPort screen uses these. The comma screen has its own options on the Comma tab. Save to apply.</p>
+              <h5 class="gx-layout__display-group">Navigation screen</h5>
+              <GalaxySettingRow feedback="draft" :row="switchRow('Map Instead of Camera', state.draft.navScreen === true)" :index="0"
+                :disabled="!editable || !!state.drag || !!state.layerDrag" :save-value="(index, value) => setProjectionDisplay('navScreen', value)" />
+              <p class="gx-note">Fills the StarPort screen with the map and arranges the turn card, speed and limit for it. Your own widget places come back when it is off.</p>
               <h5 class="gx-layout__display-group">Alerts and borders</h5>
               <p class="gx-note">Personality alerts follow the comma screen setting.</p>
               <GalaxySettingRow feedback="draft" :row="switchRow('Red Blind-Spot Border', state.draft.blindSpotBorder === true)" :index="1"
