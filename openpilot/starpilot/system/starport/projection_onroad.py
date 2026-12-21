@@ -91,6 +91,7 @@ def native_dependencies():
   from openpilot.starpilot.ui.shell import ShellMode
   from openpilot.starpilot.system.starport.projection_favorites import ProjectionFavorites
   from openpilot.starpilot.system.starport.projection_turn_buttons import ProjectionTurnButtons
+  from openpilot.starpilot.system.starport.projection_pedal_strip import ProjectionPedalStrip
   from openpilot.starpilot.system.starport.projection_now_playing import ProjectionNowPlayingFeed
   from openpilot.starpilot.system.starport.media_audio import music_control
   from openpilot.starpilot.models.jetlink_status import JetlinkStatusFeed
@@ -156,7 +157,7 @@ def native_dependencies():
                          alert=OnroadAlert, alert_size=AlertSize, map_overlay=live_overlay, map_feed=MapFeed,
                          favorites=ProjectionFavorites, standby_logo=standby_logo, now_playing_feed=ProjectionNowPlayingFeed,
                          now_playing_control=music_control, jetlink_feed=JetlinkStatusFeed, gpu_inputs=gpu_inputs,
-                         turn_buttons=ProjectionTurnButtons)
+                         turn_buttons=ProjectionTurnButtons, pedal_strip=ProjectionPedalStrip)
 
 
 class ProjectionOnroad:
@@ -221,6 +222,9 @@ class ProjectionOnroad:
       self.turn_buttons = None
       if getattr(native, 'turn_buttons', None) is not None:
         self.turn_buttons = native.turn_buttons(native.rl, native.ui_state, viewport)
+      self.pedal_strip = None
+      if self.turn_buttons is not None and getattr(native, 'pedal_strip', None) is not None:
+        self.pedal_strip = native.pedal_strip(native.rl, native.ui_state, viewport, native.display_message)
       self.monitor = native.monitor(native.profile.LARGE)
       self._monitor_pair = None
       self._monitor_pair_ns = None
@@ -582,6 +586,8 @@ class ProjectionOnroad:
       self.onroad.render(self._state)
       if self.turn_buttons is not None:
         self.turn_buttons.render(self._state, self.fonts, self.native.font_role.BOLD)
+      if self.pedal_strip is not None:
+        self.pedal_strip.render(self.turn_buttons.visible(self._state), self.fonts, self.native.font_role.BOLD)
       self.fonts.draw('StarPilot', self.native.font_role.BRAND, 30, self.width - 210, self.height - 90)
     else:
       self._state = None

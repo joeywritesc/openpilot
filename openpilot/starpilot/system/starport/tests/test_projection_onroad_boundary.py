@@ -83,6 +83,29 @@ class TestProjectionOnroad(unittest.TestCase):
     view.close()
     feed.close.assert_called_once()
 
+  def test_turn_buttons_and_pedal_strip_are_drawn_and_buttons_own_their_touches(self):
+    native, _ = self.dependencies()
+    native.font_role.BOLD = 'bold'
+    buttons, strip, favorites = Mock(), Mock(), Mock(document={'favorites': []}, error='')
+    buttons.touch.side_effect = lambda kind, x, y, state: x < 400
+    native.turn_buttons, native.pedal_strip = Mock(return_value=buttons), Mock(return_value=strip)
+    native.favorites = lambda authorized: favorites
+    view = projection.ProjectionOnroad(dependencies=native, viewport=(1860, 1240))
+    self.addCleanup(view.close)
+    native.turn_buttons.assert_called_once_with(native.rl, native.ui_state, (1860, 1240))
+    native.pedal_strip.assert_called_once_with(native.rl, native.ui_state, (1860, 1240), native.display_message)
+    native.ui_state.started = True
+    native.ui_state.started_frame = 9
+    view.render()
+    self.assertIs(buttons.render.call_args.args[0], view._state)
+    self.assertIs(strip.render.call_args.args[0], buttons.visible.return_value)
+    view.handle_touches([SimpleNamespace(kind='down', x=.1, y=.7)])
+    favorites.touch.assert_not_called()
+    view.handle_touches([SimpleNamespace(kind='down', x=.5, y=.7)])
+    favorites.touch.assert_called_once()
+    view.cancel_touch()
+    buttons.cancel.assert_called_once()
+
   def test_navigation_touch_owner_receives_coordinates_and_cancels_offroad(self):
     native, _ = self.dependencies()
     owner = Mock(document={'favorites': []}, error='')

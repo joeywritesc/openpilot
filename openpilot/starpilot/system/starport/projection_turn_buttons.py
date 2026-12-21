@@ -6,7 +6,7 @@ from openpilot.starpilot.lateral.turn_initiation_preferences import saved
 
 SIZE = (380, 170)
 MARGIN = 30
-BOTTOM = 440   # top edge above the bottom of the canvas, clear of the driver monitor and torque bar
+BOTTOM = 450   # top edge above the bottom of the canvas, clear of the following distance and driver monitor
 SLOP = 30
 SETTING_NS = 1_000_000_000
 REQUEST_NS = 100_000_000
