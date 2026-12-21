@@ -16,6 +16,7 @@ import tempfile
 from dataclasses import dataclass
 
 from openpilot.common.constants import CV
+from openpilot.common.swaglog import cloudlog
 
 PATH = "/dev/shm/starpilot_turn_request.json"
 CARS = ("POLESTAR_2",)
@@ -110,6 +111,10 @@ class TurnRequest:
     self.turned = False
     self.least_deg = math.inf
 
+  def ended(self, reason, now_ns):
+    cloudlog.event("turnRequestEnd", reason=reason, direction='left' if self.request.direction == LEFT else 'right',
+                   pressedMonoTime=self.request.pressed_ns, monoTime=now_ns)
+
   def update(self, sm, now_ns: int) -> int:
     if not self.enabled:
       return NONE
@@ -120,9 +125,12 @@ class TurnRequest:
       if request is None:
         if self.request is not None:
           clear(self.request, self.path)  # expired
+          self.ended('cancelled or expired', now_ns)
         self.reset()
         return NONE
       if request != self.request:
+        if self.request is not None:
+          self.ended('replaced', now_ns)
         self.reset(request)
       dt = 0. if self.last_ns is None else min(max((now_ns - self.last_ns) / 1e9, 0.), .2)
       self.last_ns = now_ns
@@ -136,9 +144,12 @@ class TurnRequest:
       self.least_deg = min(self.least_deg, abs(angle))
       # either way: turning the other way also ends the request
       self.turned |= abs(angle) >= max(TURNED_DEG, self.least_deg + WIND_UP_DEG)
-      if (self.turn_s >= MAX_TURN_S or self.pressed_s >= TAKEOVER_S or self.inactive_s >= INACTIVE_S or
-          self.turned and abs(angle) < STRAIGHT_DEG or cs.leftBlinker or cs.rightBlinker or str(cs.gearShifter) != "drive"):
+      reason = ('timeout' if self.turn_s >= MAX_TURN_S else 'takeover' if self.pressed_s >= TAKEOVER_S else
+                'steering off' if self.inactive_s >= INACTIVE_S else 'turn done' if self.turned and abs(angle) < STRAIGHT_DEG else
+                'blinker' if cs.leftBlinker or cs.rightBlinker else 'gear' if str(cs.gearShifter) != "drive" else None)
+      if reason is not None:
         clear(request, self.path)
+        self.ended(reason, now_ns)
         self.reset()
         return NONE
       return request.direction

@@ -241,3 +241,16 @@ def test_screen_hidden_when_not_usable(tmp_path, hide):
   assert screen.buttons.visible(screen.state) is False
   assert screen.tap(tr.LEFT) == (False, False)
   assert not os.path.exists(rig.path)
+
+
+@pytest.mark.parametrize('setup,reason', [
+  (lambda r: setattr(r.cs, 'steeringPressed', True), 'takeover'), (lambda r: setattr(r.cc, 'latActive', False), 'steering off'),
+  (lambda r: tr.clear(path=r.path), 'cancelled or expired'), (lambda r: setattr(r.cs, 'gearShifter', 'reverse'), 'gear')])
+def test_end_is_logged_once_with_the_reason(rig, monkeypatch, setup, reason):
+  seen = []
+  monkeypatch.setattr(tr.cloudlog, 'event', lambda event, **kw: seen.append((event, kw['reason'], kw['direction'])))
+  rig.tap(tr.LEFT)
+  rig.run(.5)
+  setup(rig)
+  rig.run(2)
+  assert seen == [('turnRequestEnd', reason, 'left')]
