@@ -90,6 +90,7 @@ def native_dependencies():
   from openpilot.starpilot.ui.runtime_snapshot import RuntimeSnapshotAdapter, current_message, display_message
   from openpilot.starpilot.ui.shell import ShellMode
   from openpilot.starpilot.system.starport.projection_favorites import ProjectionFavorites
+  from openpilot.starpilot.system.starport.projection_turn_buttons import ProjectionTurnButtons
   from openpilot.starpilot.system.starport.projection_now_playing import ProjectionNowPlayingFeed
   from openpilot.starpilot.system.starport.media_audio import music_control
   from openpilot.starpilot.models.jetlink_status import JetlinkStatusFeed
@@ -154,7 +155,8 @@ def native_dependencies():
                          pip_rect=Rect, pip_widgets=CAMERA_WIDGETS, placement=placement, widget_size=widget_size,
                          alert=OnroadAlert, alert_size=AlertSize, map_overlay=live_overlay, map_feed=MapFeed,
                          favorites=ProjectionFavorites, standby_logo=standby_logo, now_playing_feed=ProjectionNowPlayingFeed,
-                         now_playing_control=music_control, jetlink_feed=JetlinkStatusFeed, gpu_inputs=gpu_inputs)
+                         now_playing_control=music_control, jetlink_feed=JetlinkStatusFeed, gpu_inputs=gpu_inputs,
+                         turn_buttons=ProjectionTurnButtons)
 
 
 class ProjectionOnroad:
@@ -216,6 +218,9 @@ class ProjectionOnroad:
         self._resources.callback(self.jetlink_feed.close)
       self.exit = ProjectionExit(native.rl, lambda: self.native_focus())
       self.onroad.projection_exit_layer = self.exit.render
+      self.turn_buttons = None
+      if getattr(native, 'turn_buttons', None) is not None:
+        self.turn_buttons = native.turn_buttons(native.rl, native.ui_state, viewport)
       self.monitor = native.monitor(native.profile.LARGE)
       self._monitor_pair = None
       self._monitor_pair_ns = None
@@ -575,6 +580,8 @@ class ProjectionOnroad:
       if self._slc_input is not None:
         self._state = self._slc_input.present(self._state)
       self.onroad.render(self._state)
+      if self.turn_buttons is not None:
+        self.turn_buttons.render(self._state, self.fonts, self.native.font_role.BOLD)
       self.fonts.draw('StarPilot', self.native.font_role.BRAND, 30, self.width - 210, self.height - 90)
     else:
       self._state = None
@@ -601,6 +608,10 @@ class ProjectionOnroad:
           self.favorites.cancel()
         continue
       if getattr(self.onroad, 'uniden', None) and self.onroad.uniden.touch(event.kind, x, y, self._state):
+        if self.favorites is not None:
+          self.favorites.cancel()
+        continue
+      if self.turn_buttons is not None and self.turn_buttons.touch(event.kind, x, y, self._state):
         if self.favorites is not None:
           self.favorites.cancel()
         continue
@@ -677,6 +688,8 @@ class ProjectionOnroad:
     if getattr(self.onroad, 'uniden', None):
       self.onroad.uniden.touch('cancel', 0, 0, None)
     self.exit.cancel()
+    if self.turn_buttons is not None:
+      self.turn_buttons.cancel()
     if self.now_playing_touch is not None:
       self.now_playing_touch.cancel()
     if self._slc_input is not None:

@@ -8,6 +8,7 @@ from openpilot.common.constants import CV
 from openpilot.starpilot.navigation.wire import navigation_state
 from openpilot.starpilot.navigation.slowdown import DEFAULT_SLOWDOWN_PERCENT, valid_slowdown_percent
 from openpilot.starpilot.lateral.signal_turn import SignalTurnEvidence
+from openpilot.starpilot.lateral.turn_request import LEFT, NONE, RIGHT, TurnRequest
 
 SERVICE = 'starpilotNavigation'
 MAX_AGE_NS = 2_500_000_000
@@ -117,6 +118,8 @@ class TurnIntent:
     self.guidance = TurnInitiationPreference(params) if params is not None else None
     self.steering_capable = steering_capable(cp)
     self.signal_model = SignalTurnEvidence()
+    self.turn_request = TurnRequest(cp)
+    self.requested_turn = NONE  # car screen button, for a car whose turn signal can't be read
     self.automatic_turn_enabled = False
     self.signal_stop_hold = False
     self.signal_stop_completed = False
@@ -126,7 +129,7 @@ class TurnIntent:
   def select(self, sm, now_ns: int, current_desire, *, supported: bool, model_stop: bool, waiting_for_lane: bool = False):
     try:
       cs = sm['carState']
-      signaling = bool(cs.leftBlinker or cs.rightBlinker)
+      signaling = bool(cs.leftBlinker or cs.rightBlinker or self.requested_turn != NONE)
       preferred = self.guidance.sample(now_ns, signaling=signaling,
                                        maneuver_active=current_desire != log.Desire.none) if self.guidance is not None else False
     except (AttributeError, KeyError, TypeError):
@@ -135,7 +138,9 @@ class TurnIntent:
     if not self.automatic_turn_enabled:
       self.key = None
       self.stop_hold = self.signal_stop_hold = self.signal_stop_completed = False
+      self.requested_turn = NONE
       return current_desire
+    self.requested_turn = self.turn_request.update(sm, now_ns)
     nav = current_instruction(sm, now_ns)
     key = (nav.sessionId, nav.startedMonoTime) if nav is not None else None
     if key != self.key:
@@ -168,7 +173,8 @@ class TurnIntent:
       return current_desire
     try:
       cs, cc, device, plan = (sm[name] for name in ('carState', 'carControl', 'deviceState', 'longitudinalPlan'))
-      signaling = bool(cs.leftBlinker or cs.rightBlinker)
+      left, right = cs.leftBlinker or self.requested_turn == LEFT, cs.rightBlinker or self.requested_turn == RIGHT
+      signaling = bool(left or right)
       if (not supported or not self.steering_capable or not self.automatic_turn_enabled or
           current_desire != log.Desire.none or not cc.latActive or
           not cs.canValid or cs.canTimeout or str(cs.gearShifter) != 'drive' or
@@ -194,11 +200,11 @@ class TurnIntent:
       elif self.signal_stop_completed:
         # A completed stop may release after its final planner sample clears.
         self.signal_stop_hold = self.signal_stop_completed = False
-      if self.signal_stop_hold or cs.standstill or cs.vEgo <= 0.1 or cs.leftBlinker == cs.rightBlinker:
+      if self.signal_stop_hold or cs.standstill or cs.vEgo <= 0.1 or left == right:
         return current_desire
-      if cs.leftBlinker and not cs.leftBlindspot:
+      if left and not cs.leftBlindspot:
         return log.Desire.turnLeft
-      if cs.rightBlinker and not cs.rightBlindspot:
+      if right and not cs.rightBlindspot:
         return log.Desire.turnRight
     except (KeyError, AttributeError, TypeError, ValueError):
       pass
