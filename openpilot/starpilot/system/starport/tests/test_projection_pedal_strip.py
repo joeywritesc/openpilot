@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from openpilot.starpilot.system.starport import projection_pedal_strip as ps
-from openpilot.starpilot.system.starport.projection_pedal_strip import ACCELERATE, BRAKE, HOLD, STOP, PedalHint, ProjectionPedalStrip
+from openpilot.starpilot.system.starport.projection_pedal_strip import ACCELERATE, BRAKE, HOLD, STOP, PedalHint, ProjectionPedalStrip, planned_speed
 
 FRAME = 50_000_000
 
@@ -12,11 +12,11 @@ class Feed:
   def __init__(self):
     self.hint, self.now = PedalHint(), 10**9
 
-  def run(self, seconds, accel, stop=False, standstill=False):
+  def run(self, seconds, accel, stop=False, still=False, plan=0.):
     out = []
     for _ in range(round(seconds * 20)):
       self.now += FRAME
-      out.append(self.hint.update(self.now, accel, stop, standstill))
+      out.append(self.hint.update(self.now, accel, stop, still, plan))
     return out
 
 
@@ -57,12 +57,11 @@ def test_one_noisy_frame_is_ignored():
   assert set(feed.run(.05, -1.5) + feed.run(1, 0.)) == {HOLD}
 
 
-def test_never_says_accelerate_at_a_standstill():
+def test_stop_then_go():
   feed = Feed()
-  feed.run(.2, 2.)
-  assert feed.hint.label == ACCELERATE
-  assert set(feed.run(3, 2., standstill=True)) == {HOLD}
-  assert set(feed.run(1, 2., stop=True, standstill=True)) == {STOP}
+  assert set(feed.run(5, 0., stop=True)) == {STOP}
+  out = feed.run(1, 1.)
+  assert out[-1] == ACCELERATE and BRAKE not in out
 
 
 @pytest.mark.parametrize('gap', [ps.GAP_S + .1, -.1])
@@ -75,6 +74,7 @@ def test_gap_or_clock_jump_starts_over(gap):
 
 def test_bad_number_shows_nothing():
   assert Feed().run(.05, float('nan')) == [None]
+  assert Feed().run(.05, 0., still=True, plan=float('nan')) == [None]
 
 
 class Graphics:
@@ -100,7 +100,39 @@ def strip(messages):
   return ProjectionPedalStrip(Graphics(), ui, (1860, 1240), message, clock=lambda: 77), fonts, words, asked
 
 
-GOOD = {'modelV2': NS(action=NS(desiredAcceleration=-2., shouldStop=False)), 'carState': NS(standstill=False)}
+PLAN = NS(t=[0., 1., 2.9, 3.2, 5.], x=[0., .2, 1., 2., 4.])
+GOOD = {'modelV2': NS(action=NS(desiredAcceleration=-2., shouldStop=False), velocity=PLAN), 'carState': NS(standstill=False)}
+
+
+def test_stopped_and_the_plan_picks_up():
+  feed = Feed()
+  assert set(feed.run(5, 0., stop=True, still=True, plan=.1)) == {STOP}
+  assert set(feed.run(1, 0., stop=True, still=True, plan=2.)) == {ACCELERATE}
+  assert set(feed.run(1, 0., stop=True, still=True, plan=1.)) == {ACCELERATE}
+  assert feed.run(.05, 0., stop=True, still=True, plan=.2) == [STOP]
+
+
+def test_hold_and_accelerate_swap_quickly_but_not_every_frame():
+  feed = Feed()
+  feed.run(1, 0.)
+  assert ACCELERATE in feed.run(.6, 2.)
+  out = [x for _ in range(20) for x in feed.run(.05, 0., still=True, plan=2.) + feed.run(.05, 0., still=True)]
+  assert sum(a != b for a, b in zip(out, out[1:], strict=False)) <= 7
+
+
+def test_plan_only_decides_at_a_standstill():
+  assert set(Feed().run(2, -2., stop=True, plan=5.)) == {STOP}
+
+
+def test_planned_speed():
+  assert planned_speed(PLAN) == 2.
+  assert planned_speed(NS(t=[], x=[])) == planned_speed(NS(t=[4.], x=[])) == planned_speed(NS(t=[1.], x=[9.])) == 0.
+
+
+def test_strip_says_accelerate_when_the_plan_pulls_away():
+  view, fonts, words, _ = strip({'modelV2': NS(action=NS(desiredAcceleration=0., shouldStop=True), velocity=PLAN), 'carState': NS(standstill=True)})
+  view.render(True, fonts, None)
+  assert words == ['MODEL', ACCELERATE]
 
 
 def test_draws_the_label_from_current_data():

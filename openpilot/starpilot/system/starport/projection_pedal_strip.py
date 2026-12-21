@@ -2,7 +2,8 @@
 
 Display only: it reads modelV2.action and commands nothing. It shows with the turn buttons (Automatic Turn Initiation).
 The raw model output flips about 15 times a minute, so it is filtered, has separate on/off thresholds and a minimum hold.
-At a standstill it never says ACCELERATE: the strip must not tell anyone to go.
+At a standstill shouldStop stays set until the car is already rolling, so there the plan decides: ACCELERATE when the speed
+it plans a few seconds ahead picks up. That means the model would pull away, not that anyone checked the way is clear.
 """
 import math
 import time
@@ -14,11 +15,22 @@ COLORS = {STOP: (200, 40, 45), BRAKE: (214, 120, 30), HOLD: (52, 58, 70), ACCELE
 FILTER_S = .2
 BRAKE_ON, BRAKE_OFF = -.5, -.2         # m/s^2
 ACCELERATE_ON, ACCELERATE_OFF = .4, .15
-MIN_SHOW_S = 1.5                       # before a calmer label may replace a more urgent one
+MIN_SHOW_S = 1.5                       # before a calmer label may replace BRAKE or STOP
+SWAP_S = .3                            # between HOLD and ACCELERATE
+GO_AHEAD_S = 3.                        # at a standstill, the planned speed this far ahead ...
+GO_ON, GO_OFF = 1.5, .7                # m/s, ... means the model would pull away
 GAP_S = .5                             # longer without data starts over
 
 SIZE = (580, 80)
 TOP = 344                              # just below the speed
+
+
+def planned_speed(velocity) -> float:
+  """The model's planned speed GO_AHEAD_S from now, or 0 without a usable plan."""
+  t, x = list(velocity.t), list(velocity.x)
+  if len(t) != len(x):
+    return 0.
+  return next((float(v) for at, v in zip(t, x, strict=True) if at >= GO_AHEAD_S), 0.)
 
 
 class PedalHint:
@@ -32,19 +44,19 @@ class PedalHint:
     self.accel = 0.
     self.shown_s = 0.
 
-  def target(self, should_stop, standstill):
+  def target(self, should_stop, go):
+    if go:
+      return ACCELERATE
     if should_stop:
       return STOP
-    if standstill:
-      return HOLD
     if self.accel < (BRAKE_OFF if self.label in (BRAKE, STOP) else BRAKE_ON):
       return BRAKE
     if self.accel > (ACCELERATE_OFF if self.label == ACCELERATE else ACCELERATE_ON):
       return ACCELERATE
     return HOLD
 
-  def update(self, now_ns, accel, should_stop, standstill):
-    if not math.isfinite(accel):
+  def update(self, now_ns, accel, should_stop, standstill=False, planned_speed=0.):
+    if not math.isfinite(accel) or not math.isfinite(planned_speed):
       self.reset()
       return None
     dt = 0. if self.last_ns is None else (now_ns - self.last_ns) / 1e9
@@ -54,9 +66,11 @@ class PedalHint:
     self.last_ns = now_ns
     self.accel += (accel - self.accel) * dt / (FILTER_S + dt)
     self.shown_s += dt
-    label = self.target(should_stop, standstill)
-    held = self.label is not None and URGENCY[label] <= URGENCY[self.label] and self.shown_s < MIN_SHOW_S
-    if label != self.label and (not held or standstill and self.label == ACCELERATE):
+    go = standstill and planned_speed > (GO_OFF if self.label == ACCELERATE else GO_ON)
+    label = self.target(should_stop, go)
+    calmer = self.label is not None and URGENCY[label] <= URGENCY[self.label]
+    held = calmer and self.shown_s < (MIN_SHOW_S if URGENCY[self.label] else SWAP_S)
+    if label != self.label and not held:
       self.label, self.shown_s = label, 0.
     return self.label
 
@@ -79,7 +93,8 @@ class ProjectionPedalStrip:
       self.hint.reset()
       return None
     action = model.action
-    return self.hint.update(int(sm.logMonoTime['modelV2']), float(action.desiredAcceleration), bool(action.shouldStop), bool(car.standstill))
+    return self.hint.update(int(sm.logMonoTime['modelV2']), float(action.desiredAcceleration), bool(action.shouldStop),
+                            bool(car.standstill), planned_speed(model.velocity))
 
   def render(self, visible, fonts, role) -> None:
     if not visible:
