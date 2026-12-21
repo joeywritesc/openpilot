@@ -47,7 +47,9 @@ class CarInterface(CarInterfaceBase):
     safety_param = VolvoSafetyFlags.C1.value if c1 else VolvoSafetyFlags.EUCD.value if eucd else 0
     ret.safetyConfigs = [get_safety_config(SAFETY_VOLVO, safety_param)]
     ret.dashcamOnly = False
-    ret.steerActuatorDelay = 0.2 if (c1 or eucd) else 0.3
+    # Polestar 2: measured lateral delay is 0.25-0.30 s at city speeds (desired vs actual lateral accel, 50 windows,
+    # 5 drives). lagd only learns above 50 mph, so the 0.3 + 0.2 = 0.5 s fallback made it turn in early.
+    ret.steerActuatorDelay = 0.2 if (c1 or eucd) else 0.1 if candidate == CAR.POLESTAR_2 else 0.3
     ret.steerLimitTimer = 0.8 if eucd else 0.1
     ret.steerAtStandstill = not c1
     ret.steerControlType = structs.CarParams.SteerControlType.angle
