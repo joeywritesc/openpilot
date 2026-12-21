@@ -448,8 +448,9 @@ def _map_enabled() -> bool:
   from openpilot.starpilot.navigation.offline_roads import read_json
   document = read_json(Path(DOCUMENT_PATH), 1 << 16)
   try:
-    return bool(document["widgets"]["nav_map"]["enabled"])
-  except (TypeError, KeyError):
+    # The full-screen map (navScreen) draws streets with the saved map widget still off.
+    return document.get("navScreen") is True or bool(document["widgets"]["nav_map"]["enabled"])
+  except (AttributeError, TypeError, KeyError):
     return False
 
 

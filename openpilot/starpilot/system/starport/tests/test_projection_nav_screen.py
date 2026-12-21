@@ -148,3 +148,18 @@ def test_end_navigation_is_drawn_and_tapped_below_the_card():
   assert favorites.hit(x + size / 2, y + size / 2, state) == MAP_END
   assert favorites.hit(900, 1000, state) is None
   assert screen(False)._map_end_area()['width'] == 560
+
+
+@pytest.mark.parametrize('screen_on', (True, False))
+@pytest.mark.parametrize('widget_on', (True, False))
+def test_streets_download_whenever_a_map_is_drawn(screen_on, widget_on, tmp_path, monkeypatch):
+  from openpilot.starpilot.navigation.navtilesd import _map_enabled
+  saved = document(on=screen_on)
+  saved['widgets']['nav_map']['enabled'] = widget_on
+  path = tmp_path / 'layout.json'
+  path.write_text(json.dumps(saved))
+  monkeypatch.setattr(layout, 'DOCUMENT_PATH', str(path))
+  assert _map_enabled() is nav.arrange(saved)['widgets']['nav_map']['enabled'] is (screen_on or widget_on)
+  for broken in ('[]', 'null', '{}'):
+    path.write_text(broken)
+    assert _map_enabled() is False

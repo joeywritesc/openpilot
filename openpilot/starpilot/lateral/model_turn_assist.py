@@ -151,7 +151,8 @@ TURN_LEAD_DECEL_GATE = -0.5
 
 class ModelTurnAssist:
 
-  def __init__(self):
+  def __init__(self, lead_min_speed=TURN_LEAD_MIN_SPEED, lead_full_speed=TURN_LEAD_FULL_SPEED):
+    self.lead_min_speed, self.lead_full_speed = lead_min_speed, lead_full_speed
     self.reset()
 
   def reset_turn(self):
@@ -288,14 +289,14 @@ class ModelTurnAssist:
         if new_desired_curvature * hold_dir < abs(self.turn_hold_curvature):
           new_desired_curvature = self.turn_hold_curvature
     if (turn_admitted and anticipate and CC.latActive and (blinker_dir != 0.0) and (model_v2.meta.laneChangeState == 0) and
-        (TURN_LEAD_MIN_SPEED <= CS.vEgo < TURN_LEAD_MAX_SPEED) and (new_desired_curvature * blinker_dir > -TURN_LEAD_MODEL_OPPOSE)):
+        (self.lead_min_speed <= CS.vEgo < TURN_LEAD_MAX_SPEED) and (new_desired_curvature * blinker_dir > -TURN_LEAD_MODEL_OPPOSE)):
       d_near = max(min(TURN_LEAD_T * CS.vEgo, TURN_LEAD_MAX_M), TURN_LEAD_MIN_M)
       turning = self.curvature * blinker_dir > CURVATURE_HOLD_CONFIRM_MIN
       stopping_short = not turning and CS.aEgo < TURN_LEAD_DECEL_GATE and CS.vEgo ** 2 / (2.0 * -CS.aEgo) < TURN_LEAD_STOP_MARGIN * d_near
       lead_curvature = 0.0 if stopping_short else _plan_dual_probe(model_v2, d_near, d_near + 3.0) * TURN_LEAD_SCALE
       lead_curvature = max(min(lead_curvature, TURN_LEAD_CAP), -TURN_LEAD_CAP)
       if lead_curvature * blinker_dir > 0.0:
-        speed_w = min(max((CS.vEgo - TURN_LEAD_MIN_SPEED) / (TURN_LEAD_FULL_SPEED - TURN_LEAD_MIN_SPEED), 0.0), 1.0)
+        speed_w = min(max((CS.vEgo - self.lead_min_speed) / (self.lead_full_speed - self.lead_min_speed), 0.0), 1.0)
         engaged_ratio = abs(self.curvature) / abs(lead_curvature)
         engage_w = min(max((1.0 - engaged_ratio) / (1.0 - TURN_LEAD_ENGAGED_FRAC), 0.0), 1.0)
         lead_curvature *= speed_w * engage_w

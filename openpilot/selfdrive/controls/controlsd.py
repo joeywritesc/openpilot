@@ -41,6 +41,7 @@ from openpilot.starpilot.lateral.model_turn_assist import (
   limit_curvature_to_plan,
   update_twitch_guard,
 )
+from openpilot.starpilot.lateral.button_turn_assist import ButtonTurnAssist
 from openpilot.starpilot.lateral.turn_unlock import TurnUnlock
 from openpilot.starpilot.lateral.turn_initiation_preferences import TurnInitiationPreference
 from openpilot.starpilot.aol.runtime import (
@@ -196,6 +197,7 @@ class Controls:
     self.curvature = 0.0
     self.desired_curvature = 0.0
     self.model_turn_assist = ModelTurnAssist()
+    self.button_turn_assist = ButtonTurnAssist(self.CP)
     self.turn_unlock = TurnUnlock()
     self.turn_initiation_preferences = TurnInitiationPreference(self.params)
     self.subaru_twitch_guard_armed = False
@@ -720,6 +722,14 @@ class Controls:
           new_desired_curvature = limit_curvature_to_plan(model_v2, new_desired_curvature, CS.vEgo, min_reach=4.0)
       else:
         self.subaru_twitch_guard_armed = update_twitch_guard(False, CS.vEgo, CS.standstill)
+    button_turn_assist = getattr(self, 'button_turn_assist', None)
+    if button_turn_assist is not None and button_turn_assist.enabled:
+      new_desired_curvature = button_turn_assist.update(
+        CS, CC, model_v2, new_desired_curvature, self.curvature,
+        allowed=bool(automatic_turn and turn_valid and self.sm.all_checks(['modelV2', 'longitudinalPlan', 'deviceState']) and
+                     not self.sm.valid['lateralManeuverPlan'] and model_v2.meta.laneChangeState == LaneChangeState.off),
+        stopping=bool(model_v2.action.shouldStop or long_plan.shouldStop),
+        drive=int(self.sm['deviceState'].startedMonoTime), now_ns=lane_policy_now_ns)
     kona_tau = getattr(self, "kona_smoothing", 0.)
     from openpilot.starpilot.car.subaru.smoothing import seconds as subaru_smooth_seconds, control_maximum
 
