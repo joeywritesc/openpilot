@@ -5,6 +5,9 @@ active this runs StarPilot's ModelTurnAssist with the button in place of the tur
 toward the tapped side, only along a path the model has planned, and never without a tap. The request itself is still
 owned by modeld: it ends on a finished turn, takeover, steering off or timeout. Everything downstream is unchanged:
 curvature and jerk limits, the car's angle cap and rate limits, and panda safety. Nothing here looks for traffic.
+
+Off for now (ADD_STEERING): in a closed-loop simulation of 30 logged turns it turned in 0.1 s sooner but let go and grabbed again,
+which stalled the wheel 50 times instead of 29. The buttons still tell the model which way the driver plans to go (modeld).
 """
 import math
 from types import SimpleNamespace
@@ -14,6 +17,7 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.starpilot.lateral import turn_request
 from openpilot.starpilot.lateral.model_turn_assist import ModelTurnAssist, TURN_LEAD_CAP, _plan_positions_are_finite
 
+ADD_STEERING = False
 LEAD_MIN_SPEED = .8         # m/s; tight turns are taken at 4-8 mph, below the assist's usual 7 mph start
 LEAD_FULL_SPEED = 1.6
 READ_FRAMES = 5             # look for a tap at 20 Hz
@@ -25,8 +29,8 @@ RELEASE_RATE = .3           # 1/m per second: when the assist lets go, its share
 
 
 class ButtonTurnAssist:
-  def __init__(self, cp, path=turn_request.PATH):
-    self.enabled = turn_request.eligible(cp)
+  def __init__(self, cp, path=turn_request.PATH, add_steering=ADD_STEERING):
+    self.enabled = add_steering and turn_request.eligible(cp)
     self.path = path
     self.assist = ModelTurnAssist(lead_min_speed=LEAD_MIN_SPEED, lead_full_speed=LEAD_FULL_SPEED)
     self.frame = 0

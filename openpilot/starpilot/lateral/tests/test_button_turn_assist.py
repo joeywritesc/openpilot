@@ -27,9 +27,9 @@ def corner(side, start=1., radius=7.):
 
 
 class Rig:
-  def __init__(self, tmp_path, cp=POLESTAR):
+  def __init__(self, tmp_path, cp=POLESTAR, **kwargs):
     self.path = str(tmp_path / 'request.json')
-    self.assist = bta.ButtonTurnAssist(cp, self.path)
+    self.assist = bta.ButtonTurnAssist(cp, self.path, **(kwargs or {'add_steering': True}))
     self.cs = NS(vEgo=2.5, aEgo=0., standstill=False, steeringPressed=False, steeringTorque=0., brakePressed=False,
                  leftBlindspot=False, rightBlindspot=False, leftBlinker=False, rightBlinker=False)
     self.cc = NS(latActive=True)
@@ -72,6 +72,17 @@ def test_without_a_tap_nothing_changes(rig, desired):
   for torque in (-20., 0., 20.):
     rig.cs.steeringPressed, rig.cs.steeringTorque = bool(torque), torque
     assert [rig.frame(desired) for _ in range(12)] == [desired] * 12
+
+
+@pytest.mark.parametrize('side', (tr.LEFT, tr.RIGHT))
+def test_as_shipped_a_tap_adds_no_steering(tmp_path, side):
+  rig = Rig(tmp_path)
+  rig.assist = bta.ButtonTurnAssist(POLESTAR, rig.path)  # the way controlsd makes it
+  rig.plan(side)
+  rig.tap(side)
+  for desired in (-.05, 0., side * .01, .2):
+    assert [rig.frame(desired) for _ in range(20)] == [desired] * 20
+  assert tr.current(DRIVE, rig.now, rig.path).direction == side  # the model still gets the tap
 
 
 def test_other_cars_never_get_it(tmp_path):
