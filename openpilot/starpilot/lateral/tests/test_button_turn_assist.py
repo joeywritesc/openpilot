@@ -204,7 +204,7 @@ def test_controlsd_uses_it_after_the_model_and_before_the_limits():
   source = (Path(bta.__file__).parents[2] / 'selfdrive/controls/controlsd.py').read_text()
   call = source.index('button_turn_assist.update(')
   limits = source.index('self.desired_curvature, curvature_limited = clip_curvature(')
-  assert source.index('new_desired_curvature = model_v2.action.desiredCurvature') < call < limits
+  assert source.index('new_desired_curvature = model_action.desiredCurvature') < call < limits
   allowed = re.search(r'allowed=bool\((.*?)\),\n', source[call:], re.S).group(1)
   for condition in ('automatic_turn', 'turn_valid', "'modelV2', 'longitudinalPlan', 'deviceState'",
                     "not self.sm.valid['lateralManeuverPlan']", 'LaneChangeState.off'):
