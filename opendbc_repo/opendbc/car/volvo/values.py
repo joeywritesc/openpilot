@@ -64,6 +64,7 @@ FLEXRAY_BOX_CONFIG = FlexRayBoxConfig(
                      cycle_mask=0x03, cycle_base=1, payload_id=FLEXRAY_RADAR_INFO_2_N4_PAYLOAD_ID),
   ),
   data_rate=DATA_RATE_5M,
+  record_all=True,
 )
 
 

@@ -67,8 +67,8 @@ class CarInterface(CarInterfaceBase):
     ret.steerAtStandstill = not c1
     ret.steerControlType = structs.CarParams.SteerControlType.angle
     ret.radarUnavailable = Bus.radar not in DBC[candidate]
-    ret.alphaLongitudinalAvailable = eucd or flexray_box
-    if flexray_box and alpha_long:
+    ret.alphaLongitudinalAvailable = eucd or (flexray_box and not FLEXRAY_BOX_CONFIG.record_all)
+    if flexray_box and alpha_long and not FLEXRAY_BOX_CONFIG.record_all:
       ret.flags |= VolvoFlags.FLEXRAY_INJECT_DEV.value
       ret.openpilotLongitudinalControl = True
       ret.longitudinalActuatorDelay = 0.5

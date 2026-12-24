@@ -43,6 +43,7 @@ CMD_GET_INVENTORY = 0x0B
 ACK_OK = 0
 ACK_UNKNOWN_CMD = 3
 
+SUB_MODE_ALL = 1
 SUB_MODE_REPLACE = 2
 SUB_MAX_ENTRIES = 14  # per SUBSCRIBE message
 
@@ -249,6 +250,7 @@ class FlexRayBoxConfig:
   routes: tuple[FlexRayRoute, ...]
   channels: tuple[InjectionChannel, ...] = ()
   data_rate: int = DATA_RATE_2M
+  record_all: bool = False  # recording build: once the link is fast, have the FlexRay box forward every frame. Never injects.
   route_map: dict[int, FlexRayRoute] = field(init=False, compare=False, hash=False)  # first route of each frame
   routes_by_frame: dict[int, tuple[FlexRayRoute, ...]] = field(init=False, compare=False, hash=False)
 
@@ -534,8 +536,10 @@ class FlexRayBoxSession:
     hb = monitor.heartbeat
     assert hb is not None
     hb_current = monitor.last_heartbeat_nanos > self.ack_nanos
-    want_injector = want_injector and self.injection_allowed
-    if not self.subscribed or (hb_current and hb.forward_all):
+    want_injector = want_injector and self.injection_allowed and not self.config.record_all
+    # every frame doesn't fit at 2M, so only the usual ones are asked for until 5M is up, and again if it falls back
+    record = self.config.record_all and hb.data_rate == DATA_RATE_5M
+    if not self.subscribed or (hb_current and hb.forward_all and not record):
       return CMD_SUBSCRIBE, self.config.subscribe_args()
     if want_injector and self.channels_configured < len(self.config.channels):
       return CMD_CHANNEL_CONFIGURE, self.config.channels[self.channels_configured].args()
@@ -545,7 +549,11 @@ class FlexRayBoxSession:
         frame >= self.rate_retry_frame):
       return CMD_SET_DATA_RATE, bytes([self.config.data_rate])
     if hb_current:
-      return self._inventory_command(frame, hb)
+      inventory = self._inventory_command(frame, hb)
+      if inventory is not None:
+        return inventory
+      if record and self.inventory is not None and not hb.forward_all:
+        return CMD_SUBSCRIBE, bytes([SUB_MODE_ALL, 0])
     return None
 
   def _handle_ack(self, ack: CmdAck, frame: int, nanos: int) -> None:
