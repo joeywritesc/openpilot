@@ -292,7 +292,7 @@ def main() -> int:
 
     threading.Thread(target=housekeeping, daemon=True).start()
     from openpilot.starpilot.system.starport.bugsink_report import Reporter
-    cleanup.callback(Reporter(parked=lambda: _offroad() and not supervisor.status()["running"]).start().close)
+    cleanup.callback(Reporter(parked=lambda: _offroad() and (supervisor.waiting_parked() or not supervisor.status()["running"])).start().close)
     server = Server(STARPORT_SOCKET_PATH, supervisor, source_verifier, authority.configuration_allowed)
     cleanup.callback(server.server_close)
 

@@ -87,7 +87,7 @@ def drive(identity, tmp_path, monkeypatch):
 
 def test_the_waits_are_the_measured_ones():
   assert supervisor_module.WIRED_FIRST_REPLY_WAIT == SHORT  # answers came within 9 s
-  assert supervisor_module.WIRED_SILENT_RETRY == 2.0 and supervisor_module.WIRED_SILENT_TRIES == 12
+  assert supervisor_module.WIRED_SILENT_RETRY == 2.0
 
 
 def test_a_silent_car_is_reconnected_every_few_seconds(drive):
@@ -97,10 +97,10 @@ def test_a_silent_car_is_reconnected_every_few_seconds(drive):
   assert done.sup.status()["error"] == "Authenticating: timed out", "the reason still reaches Galaxy"
 
 
-def test_a_car_that_never_answers_goes_back_to_the_standard_waits(drive):
-  done = drive(lambda n: "silent", 15).run()
-  assert done.delays == [2.0] * 12 + [30.0] * 3
-  assert done.waits[12:] == [STANDARD] * 3
+def test_a_car_that_stays_silent_is_never_left_without_a_phone_for_long(drive):
+  done = drive(lambda n: "silent", 30).run()  # one evening drive had 31 silent tries in a row
+  assert done.delays == [2.0] * 30
+  assert done.waits == [SHORT, SHORT, STANDARD] * 10
 
 
 def test_the_car_answers_a_later_try(drive):

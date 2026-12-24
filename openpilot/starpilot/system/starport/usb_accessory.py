@@ -139,6 +139,14 @@ def parse_uevent(data: bytes) -> dict[str, str]:
   return event
 
 
+def car_connected(udc: str = UDC_NAME) -> bool:
+  """Whether a USB host has this comma configured right now. A car whose port is asleep has not."""
+  try:
+    return (Path("/sys/class/udc") / udc / "state").read_text().strip() == "configured"
+  except OSError:
+    return False
+
+
 class UeventListener:
   """Kernel uevents for the USB gadget: connection state and the accessory start request."""
 

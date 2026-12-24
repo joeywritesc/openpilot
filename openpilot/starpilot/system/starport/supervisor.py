@@ -68,12 +68,13 @@ WIRED_HFP_SETTLE = 1.0       # the car finishes its hands-free setup before it i
 NO_STARPORT_WAIT = 8.0    # a paired device must offer wireless projection within this long
 USB_HANDSHAKE_WAIT = 10.0    # the car connected but sent no AOA START this long -> present as an accessory directly
 USB_CONFIGURE_WAIT = 15.0    # slower receivers need time to enumerate after the AOA switch
-# Wired: a Polestar 2 takes the cable at once but often never opens Android Auto on it; only a fresh connection gets it going,
-# and then it answered within 9 s every time (11 of 11). So a silent car is reconnected soon, not after the growing backoff.
+# Wired: a Polestar 2 takes the cable at once but often does not open Android Auto on it. It only ever opened it within 9 s of a
+# fresh connection, once after 20 silent ones. So a silent car is reconnected soon, for as long as it is awake: a growing backoff
+# leaves the car without a phone most of the time, just when the driver taps Android Auto.
 WIRED_FIRST_REPLY_WAIT = 10.0
 WIRED_FULL_WAIT_EVERY = 3    # every third try keeps the standard wait, for a car that is only slow
 WIRED_SILENT_RETRY = 2.0
-WIRED_SILENT_TRIES = 12      # about 3 minutes; after that the standard waits and backoff
+WIRED_CAR_HOLD = 20.0        # the car is still there this long after it last had the comma configured (a reconnect takes 3 s)
 STREAM_STALL_LOG = 1.0       # a streaming loop pass slower than this is logged
 REPORTED_SETTINGS = ("connection", "usb_mode", "view", "encoder", "fps", "bitrate_kbps", "rate_control", "gpu_nv12",
                      "async_readback", "wifi_interface", "dedicated_wifi_interface", "verify_head_unit", "version_status",
@@ -155,6 +156,7 @@ class Supervisor:
   _car_silent = False     # wired: this attempt ended without one byte from the car
   _silent_tries = 0       # wired: how many attempts in a row ended that way
   _slow_talker = False    # wired: the car said something but ran out of time, so it always gets the standard wait
+  _usb_car_at = float("-inf")  # wired: when the car last had the comma configured
   _wired_car = ""         # the car's Bluetooth address while a wired session holds hands-free
   _refused_car: tuple[str, str, float] = ("", "", 0.0)  # adapter, car, when
   _adapter_car_note: dict | None = None
@@ -582,6 +584,8 @@ class Supervisor:
       raise RuntimeError(f"Unknown connection {connection!r}")
     if connection == "wired" and (reason := chestnut_blocker()):
       raise RuntimeError(reason)
+    if self.waiting_parked():
+      self.stop()  # nobody started it and no car is there
     with self._lock:
       if self._thread is not None and self._thread.is_alive():
         raise RuntimeError("Stop Android Auto before changing the connection")
@@ -654,6 +658,8 @@ class Supervisor:
     if self._bluez_factory is None and (self._source_session is None or self._shared_bluetooth_owner is None or
                                         not self._shared_bluetooth_owner.session_valid(self._source_session)):
       raise RuntimeError('Current Galaxy pairing authorization required')
+    if self.waiting_parked():
+      self.stop()
     if self._session_alive():
       raise RuntimeError('Stop projection before pairing another receiver')
     bluez = self._phone()
@@ -859,15 +865,22 @@ class Supervisor:
     if self._pairing_active():
       return
     address = config["receiver_address"]
+    if self.waiting_parked() and not (config["auto_connect"] and self._projection_enabled() and self._may_wait_parked()):
+      self.log("auto_connect_stop", reason="USB port wanted elsewhere")
+      self.stop()  # something else needs the port, and only a wait for the car holds it
     if config["connection"] == "wired" and self._projection_enabled() and config["auto_connect"]:
       if wired_blocker():
         return
       if self._bluez is not None and not self._session_alive():
         self._release_phone()  # wired needs no Bluetooth
-      # The drive is the only sign of the car: the session then waits for its USB handshake,
-      # whether the car was on before the comma booted or is switched on after.
+      # A drive always starts a session. Nothing else announces the car, and its screen is on well before the drive, so while
+      # parked a session waits at the port too: it answers in half a second once awake, and its port is dead when asleep.
       onroad = self._onroad()
-      action = self.auto.decide(now, enabled=True, onroad=onroad, car_link=False, ready=True, running=self._session_alive())
+      running = self._session_alive()
+      if running and self._car_on_usb():
+        self._usb_car_at = now
+      action = self.auto.decide(now, enabled=True, onroad=onroad, car_link=running and now - self._usb_car_at < WIRED_CAR_HOLD,
+                                ready=True, running=running, wait_parked=not onroad and self._may_wait_parked())
       self._apply_auto_action(now, action, onroad)
       return
     if not (self._projection_enabled() and config["auto_connect"] and config["connection"] == "wireless" and address):
@@ -906,9 +919,25 @@ class Supervisor:
                               (not companion or config.get('companion_learned') or car_link), running=running)
     self._apply_auto_action(now, action, onroad)
 
+  @staticmethod
+  def _car_on_usb() -> bool:
+    from openpilot.starpilot.system.starport import usb_accessory as usb
+    return usb.car_connected()
+
+  @staticmethod
+  def _may_wait_parked() -> bool:
+    """Whether the USB-C port may be held while parked: not when ADB is on (or unknown), JetLink or a chestnut uses it."""
+    from openpilot.starpilot.system.starport import usb_accessory as usb
+    return usb.adb_enabled() is False and not wired_blocker()
+
+  def waiting_parked(self) -> bool:
+    """A session nobody started by hand, still waiting at the USB port with no drive and no car."""
+    return (self._session_alive() and self.config["connection"] == "wired" and not self.auto.manual and
+            self._status["state"] == "waiting_for_usb" and not self._onroad())
+
   def _apply_auto_action(self, now: float, action: str | None, onroad: bool) -> None:
     if action == "start":
-      trigger = "onroad" if onroad else "car_connected"
+      trigger = "onroad" if onroad else "parked" if self.config["connection"] == "wired" else "car_connected"
       try:
         self.start(trigger=trigger)
       except Exception as error:
@@ -916,7 +945,7 @@ class Supervisor:
         self._set(error=f"auto-connect: {error}"[:300])
         self.log("auto_connect_refused", error=str(error))
     elif action == "stop":
-      self.log("auto_connect_stop", reason="car gone")
+      self.log("auto_connect_stop", reason="parked too long" if self.auto.suppressed else "car gone")
       self.stop()
 
   def _select_new_car(self) -> None:
@@ -1090,7 +1119,7 @@ class Supervisor:
     owner = self._shared_bluetooth_owner
     if owner is None:
       return None
-    if not enabled and self._session_alive():
+    if not enabled and self._session_alive() and not self.waiting_parked():
       from openpilot.starpilot.bluetooth.owner import BluetoothRejected
       raise BluetoothRejected('Stop Android Auto before turning Bluetooth off', code='projection_active')
     # Same lock order as select_receiver: supervisor first, then the owner releases its lease.
@@ -1519,7 +1548,7 @@ class Supervisor:
         delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
         delay = reachability.retry_delay(reach, attempt, delay)
         self._silent_tries = self._silent_tries + 1 if self._car_silent else 0
-        if 0 < self._silent_tries <= WIRED_SILENT_TRIES:
+        if self._silent_tries:
           delay = WIRED_SILENT_RETRY
         if peer_stopped:
           delay = max(delay, PEER_STOP_RETRY_SECONDS)  # the car ended projection itself; do not bounce straight back
@@ -2079,7 +2108,7 @@ class Supervisor:
                                 tls_style=self._tls_style_for(tls_key))
     session.fragment_acks = fragment_acks
     wired = config["connection"] == "wired"
-    if wired and not self._slow_talker and self._silent_tries < WIRED_SILENT_TRIES and (self._silent_tries + 1) % WIRED_FULL_WAIT_EVERY:
+    if wired and not self._slow_talker and (self._silent_tries + 1) % WIRED_FULL_WAIT_EVERY:
       session.version_wait = WIRED_FIRST_REPLY_WAIT
     tuning = car_profiles.tuning(config)
     session.max_window = tuning["max_window"]
