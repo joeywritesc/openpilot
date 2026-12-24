@@ -93,6 +93,7 @@ def native_dependencies():
   from openpilot.starpilot.system.starport.projection_favorites import ProjectionFavorites
   from openpilot.starpilot.system.starport.projection_turn_buttons import ProjectionTurnButtons
   from openpilot.starpilot.system.starport.projection_pedal_strip import ProjectionPedalStrip
+  from openpilot.starpilot.system.starport.projection_search import ProjectionSearch
   from openpilot.starpilot.system.starport.projection_now_playing import ProjectionNowPlayingFeed
   from openpilot.starpilot.system.starport.media_audio import music_control
   from openpilot.starpilot.models.jetlink_status import JetlinkStatusFeed
@@ -157,7 +158,7 @@ def native_dependencies():
                          alert=OnroadAlert, alert_size=AlertSize, map_overlay=live_overlay, map_feed=MapFeed,
                          favorites=ProjectionFavorites, standby_logo=standby_logo, now_playing_feed=ProjectionNowPlayingFeed,
                          now_playing_control=music_control, jetlink_feed=JetlinkStatusFeed, gpu_inputs=gpu_inputs,
-                         turn_buttons=ProjectionTurnButtons, pedal_strip=ProjectionPedalStrip)
+                         turn_buttons=ProjectionTurnButtons, pedal_strip=ProjectionPedalStrip, search=ProjectionSearch)
 
 
 class ProjectionOnroad:
@@ -226,6 +227,11 @@ class ProjectionOnroad:
       if self.turn_buttons is not None and getattr(native, 'pedal_strip', None) is not None:
         self.pedal_strip = native.pedal_strip(native.rl, native.ui_state, viewport, native.display_message)
         self._place_strip()
+      self.search = None
+      self._pip_showing = False
+      if getattr(native, 'search', None) is not None and getattr(native, 'favorites', None) is not None:
+        self.search = native.search(native.rl, native.ui_state, viewport, native.display_message)
+        self._resources.callback(self.search.close)
       self.monitor = native.monitor(native.profile.LARGE)
       self._monitor_pair = None
       self._monitor_pair_ns = None
@@ -399,6 +405,11 @@ class ProjectionOnroad:
         self.onroad.jetlink_status.gpu, self.onroad.jetlink_status.chestnut = gpu_inputs(self.native.ui_state)
     if self.favorites is not None:
       self.favorites.refresh()
+      if self.search is not None:
+        self.search.update(self.favorites.document if nav_screen.enabled(self.customization) else None, covers_camera=self._pip_showing)
+        if self.search.take_changed():
+          self.favorites.refresh(force=True)
+          self.search.document = self.favorites.document if nav_screen.enabled(self.customization) else None
       self.onroad.navigation_favorites.document = self.favorites.document
       self.onroad.navigation_favorites.error = self.favorites.error
     placed = self._map_placement()
@@ -479,6 +490,7 @@ class ProjectionOnroad:
     self._set_pip_showing(result == 'rendered')
 
   def _set_pip_showing(self, showing):
+    self._pip_showing = showing
     alert = getattr(self.onroad, 'alert', None)
     if alert is not None:
       alert.text_only_alert_names = BUBBLE_REDUNDANT_ALERTS if showing else frozenset()
@@ -542,8 +554,20 @@ class ProjectionOnroad:
     return replace(state, alert=self.native.alert(size=sizes.SMALL, text1=self._mode_notice[0],
                                                   alert_type='androidAutoDrivingMode/changed'))
 
+  def _render_search(self, state) -> bool:
+    search = getattr(self, 'search', None)
+    return search is not None and search.render(state, self.fonts, self.native.font_role.BOLD, self.native.font_role.MEDIUM)
+
   def _standby(self):
     rl = self.native.rl
+    search = getattr(self, 'search', None)
+    if search is not None and search.visible(None):
+      rl.draw_rectangle(0, 0, int(self.width), int(self.height), rl.Color(10, 10, 22, 255))
+      self.fonts.draw('Ready when driving', self.native.font_role.MEDIUM, 46, 180, self.height - 105, rl.Color(222, 204, 255, 255))
+      brand = self.fonts.measure('StarPilot', self.native.font_role.BRAND, 50).width
+      self.fonts.draw('StarPilot', self.native.font_role.BRAND, 50, self.width - 40 - brand, self.height - 108, rl.Color(188, 132, 255, 255))
+      self._render_search(None)
+      return
     purple = rl.Color(188, 132, 255, 255)  # StarPilot purple, as on the comma's moon
     rl.draw_rectangle(0, 0, int(self.width), int(self.height), rl.Color(10, 10, 22, 255))
     panel_height = self.height - 280
@@ -610,6 +634,8 @@ class ProjectionOnroad:
       if self.pedal_strip is not None:
         self.pedal_strip.render(self.turn_buttons.visible(self._state), self.fonts, self.native.font_role.BOLD)
       self.fonts.draw('StarPilot', self.native.font_role.BRAND, 30, self.width - 210, self.height - 90)
+      if self._render_search(self._state):
+        self.exit.draw(self.exit.document_placement(self.customization))  # never under the keyboard
     else:
       self._state = None
       if self.favorites is not None:
@@ -631,6 +657,12 @@ class ProjectionOnroad:
     for event in events:
       x, y = event.x * self.width, event.y * self.height
       if self.exit.touch(event.kind, x, y, placed):
+        if self.favorites is not None:
+          self.favorites.cancel()
+        if self.search is not None:
+          self.search.cancel()
+        continue
+      if self.search is not None and self.search.touch(event.kind, x, y, self._state):
         if self.favorites is not None:
           self.favorites.cancel()
         continue
@@ -715,6 +747,8 @@ class ProjectionOnroad:
     if getattr(self.onroad, 'uniden', None):
       self.onroad.uniden.touch('cancel', 0, 0, None)
     self.exit.cancel()
+    if self.search is not None:
+      self.search.cancel()
     if self.turn_buttons is not None:
       self.turn_buttons.cancel()
     if self.now_playing_touch is not None:
