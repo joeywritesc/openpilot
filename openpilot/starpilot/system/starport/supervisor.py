@@ -68,6 +68,12 @@ WIRED_HFP_SETTLE = 1.0       # the car finishes its hands-free setup before it i
 NO_STARPORT_WAIT = 8.0    # a paired device must offer wireless projection within this long
 USB_HANDSHAKE_WAIT = 10.0    # the car connected but sent no AOA START this long -> present as an accessory directly
 USB_CONFIGURE_WAIT = 15.0    # slower receivers need time to enumerate after the AOA switch
+# Wired: a Polestar 2 takes the cable at once but often never opens Android Auto on it; only a fresh connection gets it going,
+# and then it answered within 9 s every time (11 of 11). So a silent car is reconnected soon, not after the growing backoff.
+WIRED_FIRST_REPLY_WAIT = 10.0
+WIRED_FULL_WAIT_EVERY = 3    # every third try keeps the standard wait, for a car that is only slow
+WIRED_SILENT_RETRY = 2.0
+WIRED_SILENT_TRIES = 12      # about 3 minutes; after that the standard waits and backoff
 STREAM_STALL_LOG = 1.0       # a streaming loop pass slower than this is logged
 REPORTED_SETTINGS = ("connection", "usb_mode", "view", "encoder", "fps", "bitrate_kbps", "rate_control", "gpu_nv12",
                      "async_readback", "wifi_interface", "dedicated_wifi_interface", "verify_head_unit", "version_status",
@@ -146,6 +152,9 @@ class Supervisor:
   _reset_note: dict | None = None   # a handshake reset waiting for a session log to be written to
   _touch_reset = False   # Reset touch was tapped: ask the live session for the setup tap again
   _no_starport_since = 0.0
+  _car_silent = False     # wired: this attempt ended without one byte from the car
+  _silent_tries = 0       # wired: how many attempts in a row ended that way
+  _slow_talker = False    # wired: the car said something but ran out of time, so it always gets the standard wait
   _wired_car = ""         # the car's Bluetooth address while a wired session holds hands-free
   _refused_car: tuple[str, str, float] = ("", "", 0.0)  # adapter, car, when
   _adapter_car_note: dict | None = None
@@ -1432,6 +1441,7 @@ class Supervisor:
     receiver = {"wired": "usb", "headunitpad": "headunitpad", "openheadunit": "openheadunit"}.get(connection, self.config["receiver_name"])
     self._video_seen, self._strategy = False, None
     self._hangups = 0
+    self._silent_tries, self._slow_talker = 0, False
     self._set(hangups=0, dongle_restart=None, handshake_step="")
     if trigger == "onroad" and wireless:   # a new drive: the ladder's passes are per ignition, and the comma can stay on between drives
       self._ladder.begin_cycle(self.config["receiver_address"])
@@ -1456,6 +1466,7 @@ class Supervisor:
         peer_stopped = False
         reach = reachability.OTHER  # set by a failed attempt; a clean end or a car-ended session keeps the standard wait
         self._attempt_frames = 0
+        self._car_silent = False
         self._set(handshake_step="")
         self.log("attempt_start")
         try:
@@ -1507,6 +1518,9 @@ class Supervisor:
           continue
         delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
         delay = reachability.retry_delay(reach, attempt, delay)
+        self._silent_tries = self._silent_tries + 1 if self._car_silent else 0
+        if 0 < self._silent_tries <= WIRED_SILENT_TRIES:
+          delay = WIRED_SILENT_RETRY
         if peer_stopped:
           delay = max(delay, PEER_STOP_RETRY_SECONDS)  # the car ended projection itself; do not bounce straight back
         self._set(state="backoff", attempt=attempt, retry_in=delay, mode=None, handshake_step="")
@@ -2064,6 +2078,9 @@ class Supervisor:
     session = ProjectionSession(sock, ident.cert, ident.key, self.log, ca, version_wait=version_wait, root=ident.root,
                                 tls_style=self._tls_style_for(tls_key))
     session.fragment_acks = fragment_acks
+    wired = config["connection"] == "wired"
+    if wired and not self._slow_talker and self._silent_tries < WIRED_SILENT_TRIES and (self._silent_tries + 1) % WIRED_FULL_WAIT_EVERY:
+      session.version_wait = WIRED_FIRST_REPLY_WAIT
     tuning = car_profiles.tuning(config)
     session.max_window = tuning["max_window"]
     session.phone_frames = tuning["phone_frames"]
@@ -2080,6 +2097,10 @@ class Supervisor:
     self._stage("authenticating")
     try:
       session.authenticate()
+    except TimeoutError:
+      self._car_silent = wired and session.bytes_received == 0
+      self._slow_talker = self._slow_talker or wired and session.bytes_received > 0
+      raise
     except ssl.SSLError as error:
       self._tls_refused(tls_key, session.tls_style, error.reason or "", tls_epoch)
       raise
