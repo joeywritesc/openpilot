@@ -1,5 +1,6 @@
-"""Recording build: every FlexRay frame reaches the log, nothing is ever injected. A pretend box answers the real session."""
+"""Recording build: every FlexRay frame that fits reaches the log, nothing is ever injected. A pretend box answers the real session."""
 import dataclasses
+import struct
 
 import pytest
 
@@ -7,75 +8,97 @@ from opendbc.car import flexray_box as fb
 from opendbc.car.volvo.values import FLEXRAY_BOX_CONFIG
 
 BUS = FLEXRAY_BOX_CONFIG.bus
+USUAL = [(r.frame_id, r.cycle_mask, r.cycle_base) for r in FLEXRAY_BOX_CONFIG.routes]
+ALL = (1 << 64) - 1
 
 
 class Box:
-  def __init__(self, fast=True):
-    self.fast, self.rate, self.mode, self.counter, self.cmds, self.modes = fast, 0, 0, 0, [], []
+  def __init__(self, vehicle=range(1, 21), ecu=(), fast=True):
+    self.frames = {0: vehicle, 1: ecu}
+    self.fast, self.rate, self.counter, self.subs, self.cmds, self.most = fast, 0, 0, [], [], 0
 
   def take(self, dat):
     cmd, seq, a = dat[1], dat[2], dat[4:4 + dat[3]]
     self.cmds.append(cmd)
     reply, extra = b"", []
     if cmd == fb.CMD_SUBSCRIBE:
-      self.mode = a[0]
-      self.modes.append((a[0], self.rate))
+      assert a[0] in (fb.SUB_MODE_REPLACE, fb.SUB_MODE_APPEND) and a[1] <= fb.SUB_MAX_ENTRIES
+      new = [struct.unpack_from("<HBB", a, 2 + 4 * i) for i in range(a[1])]
+      self.subs = new if a[0] == fb.SUB_MODE_REPLACE else self.subs + new
+      self.most = max(self.most, len(self.subs))
+      assert len(self.subs) <= 64
     elif cmd == fb.CMD_SET_DATA_RATE and self.fast:
       self.rate = a[0]
     elif cmd == fb.CMD_GET_INVENTORY:
-      extra = [(fb.CANID_INVENTORY, fb.build_inventory(a[0], []), BUS)]
-      reply = bytes(4)
+      ids = [f for f in self.frames[a[0]] if f >= struct.unpack_from("<H", a, 1)[0]]
+      extra = [(fb.CANID_INVENTORY, fb.build_inventory(a[0], [fb.InventoryEntry(f, 16, 0, ALL, 0) for f in ids[i:min(i + 3, 24)]]), BUS)
+               for i in range(0, min(len(ids), 24), 3)]
+      reply = struct.pack("<HH", ids[24] if len(ids) > 24 else 0, len(self.frames[a[0]]))
     return extra + [(fb.CANID_CMD_ACK, bytes([cmd, seq, 0]) + reply + bytes(8), BUS)]
 
   def beat(self):
     self.counter = (self.counter + 1) & 0xF
-    return (fb.CANID_HEARTBEAT, fb.build_heartbeat(self.counter, mitm=True, fr_active=True,
-                                                   forward_all=self.mode == 1, data_rate=self.rate), BUS)
+    return fb.CANID_HEARTBEAT, fb.build_heartbeat(self.counter, mitm=True, fr_active=True, data_rate=self.rate), BUS
 
 
-def run(config, box, seconds=60, want_injector=True, slow_at=None):
+def run(config, box, seconds=60, slow_at=None, quiet=(0, 0)):
   session, monitor, out = fb.FlexRayBoxSession(config), fb.FlexRayBoxMonitor(BUS), []
   for f in range(seconds * 100):
     if f == slow_at:
-      box.rate, box.fast = 0, False
-    frames = out + ([box.beat()] if f % 100 == 0 else [])
+      box.rate = 0
+    frames = out + ([box.beat()] if f % 100 == 0 and not quiet[0] <= f < quiet[1] else [])
     monitor.update([(f * 10_000_000 + 1, frames)])
     out = []
-    for addr, dat, _ in session.update(f, monitor, want_injector):
+    for addr, dat, _ in session.update(f, monitor, True):
       if addr == fb.CANID_CMD:
         out += box.take(dat)
   return session
 
 
-def test_everything_is_forwarded_once_the_link_is_fast():
-  box = Box()
+def load(box):
+  ids = {f for f, mask, _ in box.subs if mask == 0}
+  usual = sum(1 / (m + 1) for f, m, _ in USUAL if f not in ids)
+  return (len(ids) + usual) * 200 * fb.link_time(32)
+
+
+def test_everything_is_recorded_when_it_fits():
+  box = Box(range(1, 21), (40, 41))
   run(FLEXRAY_BOX_CONFIG, box)
-  assert box.modes == [(fb.SUB_MODE_REPLACE, 0), (fb.SUB_MODE_ALL, 1)]
+  assert box.subs[:len(USUAL)] == USUAL
+  assert {f for f, mask, _ in box.subs if mask == 0} == {*range(1, 21), 40, 41}
+
+
+def test_only_what_fits_is_asked_for():
+  box = Box(range(1, 61), range(61, 81))
+  run(FLEXRAY_BOX_CONFIG, box)
+  assert box.subs[:len(USUAL)] == USUAL and len(box.subs) > len(USUAL) + 10
+  assert load(box) <= fb.RECORD_MAX_LOAD
 
 
 def test_never_injects_even_if_asked():
   box = Box()
-  run(FLEXRAY_BOX_CONFIG, box, want_injector=True)
+  run(FLEXRAY_BOX_CONFIG, box)
   assert fb.CMD_INJECTOR_ENABLE not in box.cmds and fb.CMD_CHANNEL_CONFIGURE not in box.cmds
 
 
 def test_slow_link_keeps_the_usual_frames():
   box = Box(fast=False)
   run(FLEXRAY_BOX_CONFIG, box)
-  assert box.modes == [(fb.SUB_MODE_REPLACE, 0)]
+  assert box.subs == USUAL and box.most == len(USUAL)
 
 
-def test_falls_back_to_the_usual_frames_if_the_link_slows_down():
+@pytest.mark.parametrize("trouble", ({"slow_at": 3000}, {"quiet": (3000, 3600)}))
+def test_back_to_the_usual_frames_for_good_after_trouble(trouble):
   box = Box()
-  run(FLEXRAY_BOX_CONFIG, box, slow_at=3000)
-  assert box.modes[1] == (fb.SUB_MODE_ALL, 1) and box.mode == fb.SUB_MODE_REPLACE
+  session = run(FLEXRAY_BOX_CONFIG, box, seconds=120, **trouble)
+  assert box.most > len(USUAL) and box.subs == USUAL
+  assert session.record_failed and box.rate == 1
 
 
 def test_a_normal_build_is_unchanged():
   box = Box()
   run(dataclasses.replace(FLEXRAY_BOX_CONFIG, record_all=False), box)
-  assert box.modes == [(fb.SUB_MODE_REPLACE, 0)]
-  assert fb.CMD_INJECTOR_ENABLE in box.cmds
+  assert box.subs == USUAL and box.most == len(USUAL)
 
 
 @pytest.mark.parametrize("frame_id", (4, 59))

@@ -43,8 +43,9 @@ CMD_GET_INVENTORY = 0x0B
 ACK_OK = 0
 ACK_UNKNOWN_CMD = 3
 
-SUB_MODE_ALL = 1
 SUB_MODE_REPLACE = 2
+SUB_MODE_APPEND = 3
+SUB_MAX_TOTAL = 64  # entries the FlexRay box holds
 SUB_MAX_ENTRIES = 14  # per SUBSCRIBE message
 
 CHANNEL_SCHEMA_V2 = 0x20  # adjacency trigger
@@ -250,7 +251,7 @@ class FlexRayBoxConfig:
   routes: tuple[FlexRayRoute, ...]
   channels: tuple[InjectionChannel, ...] = ()
   data_rate: int = DATA_RATE_2M
-  record_all: bool = False  # recording build: once the link is fast, have the FlexRay box forward every frame. Never injects.
+  record_all: bool = False  # recording build: once the link is fast, also forward every frame that fits. Never injects.
   route_map: dict[int, FlexRayRoute] = field(init=False, compare=False, hash=False)  # first route of each frame
   routes_by_frame: dict[int, tuple[FlexRayRoute, ...]] = field(init=False, compare=False, hash=False)
 
@@ -319,6 +320,39 @@ def check_inventory(config: FlexRayBoxConfig, inventory: dict[int, dict[int, Inv
       problems.append(f"injection target {ch.target_id}: frames {between} come between trigger {ch.trigger_id} and it")
       injection_ok = False
   return InventoryCheck(tuple(problems), injection_ok)
+
+
+RECORD_MAX_LOAD = 0.8  # of the link. Forwarded frames win arbitration over heartbeats and ACKs, so a full link loses the FlexRay box
+
+
+def link_time(payload_len: int) -> float:
+  """Seconds one forwarded frame takes on the link at 5M, stuff bits included"""
+  if payload_len > 64:  # sent in segments
+    return -(-payload_len // 63) * link_time(64)
+  size = next(n for n in (8, 12, 16, 20, 24, 32, 48, 64) if n >= payload_len)
+  return (35 * 1.1 + 12) / 500e3 + ((5 + size * 8) * 1.1 + 5 + 21 * 1.25) / 5e6
+
+
+def record_subscriptions(config: FlexRayBoxConfig, inventory: dict[int, dict[int, InventoryEntry]]) -> tuple[list[bytes], list[int]]:
+  """SUBSCRIBE args for the usual routes plus every other frame in the inventory that fits, and the frame IDs left out.
+  Frames we don't read yet come first, the vehicle side before the ECU side."""
+  usual: dict[int, set[int]] = {}
+  for r in config.routes:
+    usual.setdefault(r.frame_id, set()).update(c for c in range(64) if r.matches(c))
+  frames = [(source, e) for source in GENUINE_SOURCES for e in inventory.get(source, {}).values()]
+  cost = lambda e, cycles: cycles / 64 * 200 * link_time(e.len_words * 2)  # 200 cycles a second
+  load = sum(cost(e, len(usual.get(e.frame_id, ()))) for _, e in frames)
+  entries = [struct.pack("<HBB", r.frame_id, r.cycle_mask, r.cycle_base) for r in config.routes]
+  left_out = []
+  for _, e in sorted(frames, key=lambda x: (x[1].frame_id in usual, x[0], x[1].frame_id)):
+    more = cost(e, sum(1 for c in range(64) if e.data_cycles >> c & 1 and c not in usual.get(e.frame_id, ())))
+    if load + more <= RECORD_MAX_LOAD and len(entries) < SUB_MAX_TOTAL:
+      load += more
+      entries.append(struct.pack("<HBB", e.frame_id, 0, 0))
+    else:
+      left_out.append(e.frame_id)
+  pages = [entries[i:i + SUB_MAX_ENTRIES] for i in range(0, len(entries), SUB_MAX_ENTRIES)]
+  return [bytes([SUB_MODE_APPEND if i else SUB_MODE_REPLACE, len(p)]) + b"".join(p) for i, p in enumerate(pages)], left_out
 
 
 def route_forwarded(can_packets, config: FlexRayBoxConfig) -> list:
@@ -437,9 +471,13 @@ class FlexRayBoxSession:
     self.resets_seen = 0
     self.ack_nanos = 0  # heartbeats older than the last ACK predate that command's effect
     self.inventory_rx: list[tuple[int, list[InventoryEntry]]] = [] # inventory can be split across multiple messages
+    self.record_failed = False  # the link slowed down or the FlexRay box went quiet while recording: usual frames only from then on
+    self.record_pages: list[bytes] | None = None
     self._reset_state()
 
   def _reset_state(self) -> None:
+    self.record_failed |= self.record_pages is not None
+    self.record_pages = None  # SUBSCRIBE messages still to send; None = not recording
     self.subscribed = False
     self.channels_configured = 0
     self.rate_attempts = 0
@@ -537,9 +575,9 @@ class FlexRayBoxSession:
     assert hb is not None
     hb_current = monitor.last_heartbeat_nanos > self.ack_nanos
     want_injector = want_injector and self.injection_allowed and not self.config.record_all
-    # every frame doesn't fit at 2M, so only the usual ones are asked for until 5M is up, and again if it falls back
-    record = self.config.record_all and hb.data_rate == DATA_RATE_5M
-    if not self.subscribed or (hb_current and hb.forward_all and not record):
+    if self.record_pages is not None and hb_current and hb.data_rate != DATA_RATE_5M:
+      self.record_failed, self.record_pages, self.subscribed = True, None, False
+    if not self.subscribed or (hb_current and hb.forward_all):
       return CMD_SUBSCRIBE, self.config.subscribe_args()
     if want_injector and self.channels_configured < len(self.config.channels):
       return CMD_CHANNEL_CONFIGURE, self.config.channels[self.channels_configured].args()
@@ -552,8 +590,11 @@ class FlexRayBoxSession:
       inventory = self._inventory_command(frame, hb)
       if inventory is not None:
         return inventory
-      if record and self.inventory is not None and not hb.forward_all:
-        return CMD_SUBSCRIBE, bytes([SUB_MODE_ALL, 0])
+      if self.config.record_all and self.record_pages is None and self.inventory and not self.record_failed and hb.data_rate == DATA_RATE_5M:
+        self.record_pages, left_out = record_subscriptions(self.config, self.inventory)
+        carlog.warning("FlexRay box: recording every frame that fits, left out %s", left_out)
+      if self.record_pages:
+        return CMD_SUBSCRIBE, self.record_pages[0]
     return None
 
   def _handle_ack(self, ack: CmdAck, frame: int, nanos: int) -> None:
@@ -570,6 +611,8 @@ class FlexRayBoxSession:
     if ack.status != ACK_OK:
       self.retry_frame = frame + CMD_RETRY_BACKOFF
     elif cmd == CMD_SUBSCRIBE:
+      if self.subscribed and self.record_pages:
+        self.record_pages.pop(0)
       self.subscribed = True
     elif cmd == CMD_CHANNEL_CONFIGURE:
       self.channels_configured += 1
