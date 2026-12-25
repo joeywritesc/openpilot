@@ -1,4 +1,4 @@
-"""Recording build: every FlexRay frame that fits reaches the log, nothing is ever injected. A pretend box answers the real session."""
+"""Recording build: every FlexRay frame reaches the log, nothing is ever injected. A pretend box answers the real session."""
 import dataclasses
 import struct
 
@@ -13,9 +13,9 @@ ALL = (1 << 64) - 1
 
 
 class Box:
-  def __init__(self, vehicle=range(1, 21), ecu=(), fast=True):
+  def __init__(self, vehicle=range(2, 42, 2), ecu=(), fast=True):
     self.frames = {0: vehicle, 1: ecu}
-    self.fast, self.rate, self.counter, self.subs, self.cmds, self.most = fast, 0, 0, [], [], 0
+    self.fast, self.rate, self.counter, self.subs, self.cmds, self.most, self.seen = fast, 0, 0, [], [], 0, set()
 
   def take(self, dat):
     cmd, seq, a = dat[1], dat[2], dat[4:4 + dat[3]]
@@ -26,7 +26,9 @@ class Box:
       new = [struct.unpack_from("<HBB", a, 2 + 4 * i) for i in range(a[1])]
       self.subs = new if a[0] == fb.SUB_MODE_REPLACE else self.subs + new
       self.most = max(self.most, len(self.subs))
-      assert len(self.subs) <= 64
+      assert len(self.subs) <= 64 and self.subs[:len(USUAL)] == USUAL
+      assert load(self) <= fb.RECORD_MAX_LOAD
+      self.seen |= {f for f, mask, _ in self.subs if mask == 0}
     elif cmd == fb.CMD_SET_DATA_RATE and self.fast:
       self.rate = a[0]
     elif cmd == fb.CMD_GET_INVENTORY:
@@ -62,17 +64,35 @@ def load(box):
 
 
 def test_everything_is_recorded_when_it_fits():
-  box = Box(range(1, 21), (40, 41))
+  box = Box(range(2, 42, 2), (50, 60))
   run(FLEXRAY_BOX_CONFIG, box)
   assert box.subs[:len(USUAL)] == USUAL
-  assert {f for f, mask, _ in box.subs if mask == 0} == {*range(1, 21), 40, 41}
+  assert {f for f, mask, _ in box.subs if mask == 0} == {*range(2, 42, 2), 50, 60}
 
 
-def test_only_what_fits_is_asked_for():
+def test_groups_take_turns_when_not_everything_fits():
   box = Box(range(1, 61), range(61, 81))
-  run(FLEXRAY_BOX_CONFIG, box)
-  assert box.subs[:len(USUAL)] == USUAL and len(box.subs) > len(USUAL) + 10
-  assert load(box) <= fb.RECORD_MAX_LOAD
+  session = run(FLEXRAY_BOX_CONFIG, box)
+  assert box.seen == set(range(1, 81))
+  assert len(session.record_groups) >= 3 and session.record_turn > len(session.record_groups)
+
+
+def test_bursts_fit_the_queue_in_the_box():
+  ids = {f: 32 for f in range(1, 40)}
+  assert fb.most_waiting(ids) > 15  # all at once would overflow it
+  box = Box(range(1, 40))
+  session = run(FLEXRAY_BOX_CONFIG, box)
+  assert box.seen == set(ids)
+  for group in session.record_groups:
+    asked = {struct.unpack_from("<H", p, 2 + 4 * i)[0]: 32 for p in group for i in range(p[1])}
+    assert fb.most_waiting(asked) <= fb.RECORD_QUEUE
+
+
+def test_a_frame_listed_on_both_sides_counts_once():
+  """On a real board, just after the split, a few frames were listed on both sides"""
+  both = {0: {1: fb.InventoryEntry(1, 16, 0, ALL, 0)}, 1: {1: fb.InventoryEntry(1, 16, 0, 1, 0), 2: fb.InventoryEntry(2, 16, 0, 0, ALL)}}
+  [[page]] = fb.record_groups(FLEXRAY_BOX_CONFIG, both)
+  assert page[1] == len(USUAL) + 1 and page[-4:] == struct.pack("<HBB", 1, 0, 0)
 
 
 def test_never_injects_even_if_asked():

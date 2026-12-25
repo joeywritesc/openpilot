@@ -251,7 +251,7 @@ class FlexRayBoxConfig:
   routes: tuple[FlexRayRoute, ...]
   channels: tuple[InjectionChannel, ...] = ()
   data_rate: int = DATA_RATE_2M
-  record_all: bool = False  # recording build: once the link is fast, also forward every frame that fits. Never injects.
+  record_all: bool = False  # recording build: once the link is fast, also forward every other frame, in groups that take turns if they don't fit together. Never injects.
   route_map: dict[int, FlexRayRoute] = field(init=False, compare=False, hash=False)  # first route of each frame
   routes_by_frame: dict[int, tuple[FlexRayRoute, ...]] = field(init=False, compare=False, hash=False)
 
@@ -322,6 +322,9 @@ def check_inventory(config: FlexRayBoxConfig, inventory: dict[int, dict[int, Inv
   return InventoryCheck(tuple(problems), injection_ok)
 
 
+RECORD_TURN = 100      # 100 Hz frames each group is forwarded for
+RECORD_QUEUE = 11      # frames waiting in the FlexRay box at once, it holds 15
+FLEXRAY_SLOT = 44e-6   # s from one frame ID to the next, about: 32 bytes at 10 Mbit/s, 113 slots in a 5 ms cycle
 RECORD_MAX_LOAD = 0.8  # of the link. Forwarded frames win arbitration over heartbeats and ACKs, so a full link loses the FlexRay box
 
 
@@ -333,26 +336,48 @@ def link_time(payload_len: int) -> float:
   return (35 * 1.1 + 12) / 500e3 + ((5 + size * 8) * 1.1 + 5 + 21 * 1.25) / 5e6
 
 
-def record_subscriptions(config: FlexRayBoxConfig, inventory: dict[int, dict[int, InventoryEntry]]) -> tuple[list[bytes], list[int]]:
-  """SUBSCRIBE args for the usual routes plus every other frame in the inventory that fits, and the frame IDs left out.
-  Frames we don't read yet come first, the vehicle side before the ECU side."""
+def most_waiting(sizes: dict[int, int]) -> int:
+  """Frames waiting in the FlexRay box at the worst moment, if all of these (frame ID -> bytes) come in every cycle: they arrive faster than they leave"""
+  ids, free, most = sorted(sizes), 0., 0
+  done: list[float] = []
+  for cycle in range(2):
+    for f in ids:
+      now = cycle * 0.005 + f * FLEXRAY_SLOT
+      done = [d for d in done if d > now]
+      free = max(free, now) + link_time(sizes[f])
+      done.append(free)
+      most = max(most, len(done))
+  return most
+
+
+def record_groups(config: FlexRayBoxConfig, inventory: dict[int, dict[int, InventoryEntry]]) -> list[list[bytes]]:
+  """Every frame in the inventory, in groups that each fit the link together with the usual routes: a list of SUBSCRIBE args per group.
+  One entry per frame ID: right after the relay splits the bus a frame can be listed on both sides, and SUBSCRIBE doesn't tell them apart."""
   usual: dict[int, set[int]] = {}
   for r in config.routes:
     usual.setdefault(r.frame_id, set()).update(c for c in range(64) if r.matches(c))
-  frames = [(source, e) for source in GENUINE_SOURCES for e in inventory.get(source, {}).values()]
+  frames: dict[int, list[InventoryEntry]] = {}
+  for source in GENUINE_SOURCES:  # the vehicle side first
+    for e in sorted(inventory.get(source, {}).values(), key=lambda e: e.frame_id):
+      if e.data_cycles:
+        frames.setdefault(e.frame_id, []).append(e)
   cost = lambda e, cycles: cycles / 64 * 200 * link_time(e.len_words * 2)  # 200 cycles a second
-  load = sum(cost(e, len(usual.get(e.frame_id, ()))) for _, e in frames)
-  entries = [struct.pack("<HBB", r.frame_id, r.cycle_mask, r.cycle_base) for r in config.routes]
-  left_out = []
-  for _, e in sorted(frames, key=lambda x: (x[1].frame_id in usual, x[0], x[1].frame_id)):
-    more = cost(e, sum(1 for c in range(64) if e.data_cycles >> c & 1 and c not in usual.get(e.frame_id, ())))
-    if load + more <= RECORD_MAX_LOAD and len(entries) < SUB_MAX_TOTAL:
-      load += more
-      entries.append(struct.pack("<HBB", e.frame_id, 0, 0))
-    else:
-      left_out.append(e.frame_id)
-  pages = [entries[i:i + SUB_MAX_ENTRIES] for i in range(0, len(entries), SUB_MAX_ENTRIES)]
-  return [bytes([SUB_MODE_APPEND if i else SUB_MODE_REPLACE, len(p)]) + b"".join(p) for i, p in enumerate(pages)], left_out
+  base = sum(max(cost(e, len(usual[f])) for e in es) for f, es in frames.items() if f in usual)
+  first = [struct.pack("<HBB", r.frame_id, r.cycle_mask, r.cycle_base) for r in config.routes]
+  sizes = {f: max(e.len_words * 2 for e in es) for f, es in frames.items()}
+  always = {f: sizes[f] for f in frames if f in usual}
+  groups: list[tuple[float, list[bytes], dict[int, int]]] = []
+  for frame_id, es in frames.items():
+    more = sum(cost(e, sum(1 for c in range(64) if e.data_cycles >> c & 1 and c not in usual.get(frame_id, ()))) for e in es)
+    fits = next((i for i, (load, entries, own) in enumerate(groups) if load + more <= RECORD_MAX_LOAD and len(entries) < SUB_MAX_TOTAL and
+                 most_waiting(own | {frame_id: sizes[frame_id]}) <= RECORD_QUEUE), None)
+    if fits is None:
+      groups.append((base, list(first), dict(always)))
+      fits = len(groups) - 1
+    load, entries, own = groups[fits]
+    groups[fits] = (load + more, entries + [struct.pack("<HBB", frame_id, 0, 0)], own | {frame_id: sizes[frame_id]})
+  return [[bytes([SUB_MODE_APPEND if i else SUB_MODE_REPLACE, len(e[i:i + SUB_MAX_ENTRIES])]) + b"".join(e[i:i + SUB_MAX_ENTRIES])
+           for i in range(0, len(e), SUB_MAX_ENTRIES)] for _, e, _ in groups]
 
 
 def route_forwarded(can_packets, config: FlexRayBoxConfig) -> list:
@@ -473,6 +498,9 @@ class FlexRayBoxSession:
     self.inventory_rx: list[tuple[int, list[InventoryEntry]]] = [] # inventory can be split across multiple messages
     self.record_failed = False  # the link slowed down or the FlexRay box went quiet while recording: usual frames only from then on
     self.record_pages: list[bytes] | None = None
+    self.record_groups: list[list[bytes]] = []
+    self.record_turn = 0
+    self.record_next = 0
     self._reset_state()
 
   def _reset_state(self) -> None:
@@ -591,10 +619,15 @@ class FlexRayBoxSession:
       if inventory is not None:
         return inventory
       if self.config.record_all and self.record_pages is None and self.inventory and not self.record_failed and hb.data_rate == DATA_RATE_5M:
-        self.record_pages, left_out = record_subscriptions(self.config, self.inventory)
-        carlog.warning("FlexRay box: recording every frame that fits, left out %s", left_out)
-      if self.record_pages:
-        return CMD_SUBSCRIBE, self.record_pages[0]
+        self.record_groups = record_groups(self.config, self.inventory)
+        carlog.warning("FlexRay box: recording every frame, in %d groups", len(self.record_groups))
+        self.record_turn, self.record_pages, self.record_next = 0, [], frame
+    if self.record_pages == [] and frame >= self.record_next and (self.record_turn == 0 or len(self.record_groups) > 1):
+      self.record_pages = list(self.record_groups[self.record_turn % len(self.record_groups)])
+      self.record_turn += 1
+      self.record_next = frame + RECORD_TURN
+    if self.record_pages:  # not held up by the 1 Hz heartbeat, or a turn would mostly be spent switching
+      return CMD_SUBSCRIBE, self.record_pages[0]
     return None
 
   def _handle_ack(self, ack: CmdAck, frame: int, nanos: int) -> None:
